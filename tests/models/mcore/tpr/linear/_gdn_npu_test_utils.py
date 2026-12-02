@@ -235,7 +235,9 @@ def make_qwen35_model(
         raise ValueError("the migrated test helper supports 4-layer and 24-layer models")
     if attention_pattern is not None:
         attention_pattern = tuple(attention_pattern)
-        if len(attention_pattern) != num_layers or any(value not in (0, 1) for value in attention_pattern):
+        if len(attention_pattern) != num_layers or any(
+            type(value) is not int or value not in (0, 1) for value in attention_pattern
+        ):
             raise ValueError(
                 "attention_pattern must contain one 0/1 entry per layer "
                 "(1=GDN, 0=Full Attention)"
@@ -288,7 +290,9 @@ def _apply_attention_pattern(transformer_block_spec, attention_pattern: tuple[in
         container = container.submodules
     layer_specs = getattr(container, "layer_specs", None)
     if not isinstance(layer_specs, list) or len(layer_specs) != len(attention_pattern):
-        raise TypeError("TransformerBlock spec must expose one layer_specs entry per attention pattern item")
+        raise TypeError(
+            "TransformerBlock spec must expose one layer_specs entry per attention pattern item"
+        )
 
     gdn_template = fa_template = None
     for layer_spec in layer_specs:
@@ -300,9 +304,13 @@ def _apply_attention_pattern(transformer_block_spec, attention_pattern: tuple[in
             fa_template = attention_spec
 
     if any(attention_pattern) and gdn_template is None:
-        raise RuntimeError("default Qwen3.5 spec did not provide a GatedDeltaNet attention template")
+        raise RuntimeError(
+            "default Qwen3.5 spec did not provide a GatedDeltaNet attention template"
+        )
     if not all(attention_pattern) and fa_template is None:
-        raise RuntimeError("default Qwen3.5 spec did not provide a Full SelfAttention template")
+        raise RuntimeError(
+            "default Qwen3.5 spec did not provide a Full SelfAttention template"
+        )
 
     for layer_spec, is_gdn in zip(layer_specs, attention_pattern):
         layer_spec.submodules.self_attention = copy.deepcopy(gdn_template if is_gdn else fa_template)
