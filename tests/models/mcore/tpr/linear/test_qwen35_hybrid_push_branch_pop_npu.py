@@ -303,7 +303,9 @@ def _connected_forward_segment(
     from verl.models.mcore.tpr.context import TPRAttentionContext, use_tpr_attention_context
     from verl.workers.engine.megatron.tpr.executor import build_suffix_rotary_pos_emb
 
-    has_gdn = any(getattr(module, "tpr_state_kind", None) == "gdn" for module in model.modules())
+    has_gdn = any(
+        getattr(module, "tpr_state_kind", None) == "gdn" for module in model.modules()
+    )
     device = next(model.parameters()).device
     input_ids = segment.token_ids.to(device=device).unsqueeze(0)
     position_ids = (
@@ -663,6 +665,7 @@ def test_four_layer_native_vs_connected_attention_patterns(
 
     print(
         f"\n===== FOUR-LAYER {case_name.upper()} NATIVE vs CONNECTED "
+        f"pattern={''.join('G' if value else 'F' for value in attention_pattern)} "
         f"GDN={len(expected_gdn)} FA={len(expected_fa)} =====",
         flush=True,
     )
