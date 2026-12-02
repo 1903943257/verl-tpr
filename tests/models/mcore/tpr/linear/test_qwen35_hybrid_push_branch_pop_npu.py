@@ -606,7 +606,7 @@ def test_full_qwen35_hybrid_push_branch_pop_matches_materialized_paths(runtime, 
     (
         pytest.param("pure_gdn", (1, 1, 1, 1), id="gdn4"),
         pytest.param("pure_fa", (0, 0, 0, 0), id="fa4"),
-        pytest.param("hybrid", (1, 1, 1, 0), id="hybrid4-native-connected"),
+        pytest.param("hybrid", (1, 1, 1, 0), id="hybrid4_ablation"),
     ),
 )
 def test_four_layer_native_vs_connected_attention_patterns(
