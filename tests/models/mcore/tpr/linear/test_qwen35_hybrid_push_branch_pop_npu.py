@@ -299,7 +299,6 @@ def _connected_forward_segment(
     connected to autograd and supports pure-GDN models, which the production
     Hybrid SegmentExecutor currently rejects because it has no FA KV layers.
     """
-    from verl.experimental.tpr.context import get_tpr_attention_context  # noqa: F401
     from verl.experimental.tpr.gdn.context import GDNTPRAttentionContext
     from verl.models.mcore.tpr.context import TPRAttentionContext, use_tpr_attention_context
     from verl.workers.engine.megatron.tpr.executor import build_suffix_rotary_pos_emb
@@ -619,8 +618,6 @@ def test_four_layer_native_vs_connected_attention_patterns(
     Connected Split uses the TPR Stateful wrappers with graph-connected parent
     states, so this test isolates the Native/Connected numerical seam.
     """
-    from ._gdn_npu_test_utils import make_qwen35_model
-
     torch.manual_seed(354001)
     native_model = make_qwen35_model(
         runtime,
