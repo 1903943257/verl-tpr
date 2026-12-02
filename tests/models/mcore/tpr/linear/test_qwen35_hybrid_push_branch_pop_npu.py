@@ -855,12 +855,72 @@ def test_four_layer_native_vs_connected_attention_patterns(
     assert len(expected_fa) == len(connected_fa)
 
     plan = _plan(64)
-    with _no_cp_probe(monkeypatch):
-        native_loss, native_logprobs, native_grads = _native_reference(
-            native_model, plan, runtime.device
-        )
-        connected_grads, connected_loss, connected_logprobs = (
-            _connected_split_reference_direct(connected_model, plan)
+    native_trace = _LayerTrace(native_model) if case_name == "pure_gdn" else None
+    connected_trace = _LayerTrace(connected_model) if case_name == "pure_gdn" else None
+    try:
+        with _no_cp_probe(monkeypatch):
+            native_run1 = _native_reference(
+                native_model,
+                plan,
+                runtime.device,
+                layer_trace=native_trace,
+                trace_run="native_run1",
+            )
+            native_run2 = _native_reference(
+                native_model,
+                plan,
+                runtime.device,
+                layer_trace=native_trace,
+                trace_run="native_run2",
+            )
+            connected_run1 = _connected_split_reference_direct(
+                connected_model,
+                plan,
+                layer_trace=connected_trace,
+                trace_run="connected_run1",
+            )
+            connected_run2 = _connected_split_reference_direct(
+                connected_model,
+                plan,
+                layer_trace=connected_trace,
+                trace_run="connected_run2",
+            )
+    finally:
+        if native_trace is not None:
+            native_trace.close()
+        if connected_trace is not None:
+            connected_trace.close()
+
+    native_loss, native_logprobs, native_grads = native_run1
+    native_loss_2, native_logprobs_2, native_grads_2 = native_run2
+    connected_grads, connected_loss, connected_logprobs = connected_run1
+    connected_grads_2, connected_loss_2, connected_logprobs_2 = connected_run2
+
+    print("===== SELF REPEATABILITY: NATIVE RUN1 vs RUN2 =====", flush=True)
+    _report_repeatability(
+        "Native self-repeat",
+        native_loss,
+        native_logprobs,
+        native_grads,
+        native_loss_2,
+        native_logprobs_2,
+        native_grads_2,
+    )
+    print("===== SELF REPEATABILITY: CONNECTED RUN1 vs RUN2 =====", flush=True)
+    _report_repeatability(
+        "Connected self-repeat",
+        connected_loss,
+        connected_logprobs,
+        connected_grads,
+        connected_loss_2,
+        connected_logprobs_2,
+        connected_grads_2,
+    )
+    if case_name == "pure_gdn":
+        _report_gdn_layerwise_trace(
+            native_trace,
+            connected_trace,
+            prefix_length=plan.segment_plan.get(0).length,
         )
 
     failures = []
