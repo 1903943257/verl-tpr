@@ -171,12 +171,7 @@ class AllToAllProbe:
         return self.calls.count(direction)
 
 
-def qwen35_config(
-    *,
-    cp_size: int,
-    num_layers: int = 24,
-    attention_pattern: tuple[int, ...] | None = None,
-):
+def qwen35_config(*, cp_size: int, num_layers: int = 24):
     from megatron.core.transformer.transformer_config import TransformerConfig
 
     return TransformerConfig(
@@ -192,7 +187,7 @@ def qwen35_config(
         linear_num_key_heads=16,
         linear_num_value_heads=16,
         experimental_attention_variant="gated_delta_net",
-        linear_attention_freq=4 if attention_pattern is None else list(attention_pattern),
+        linear_attention_freq=4,
         attention_output_gate=True,
         normalization="RMSNorm",
         layernorm_epsilon=1e-6,
@@ -245,12 +240,10 @@ def make_qwen35_model(
                 "attention_pattern must contain one 0/1 entry per layer "
                 "(1=GDN, 0=Full Attention)"
             )
-    config = qwen35_config(
-        cp_size=cp_size,
-        num_layers=num_layers,
-        attention_pattern=attention_pattern,
-    )
+    config = qwen35_config(cp_size=cp_size, num_layers=num_layers)
     spec = get_transformer_block_with_experimental_attention_variant_spec(config)
+    if attention_pattern is not None:
+        spec = _apply_attention_pattern(spec, attention_pattern)
     if tpr:
         if cp_size not in (1, 2):
             raise NotImplementedError("Hybrid TPR test helper requires CP=1/2")
@@ -279,6 +272,41 @@ def make_qwen35_model(
             module.tp_group = runtime.tp_group
     model.train()
     return model
+
+
+def _apply_attention_pattern(transformer_block_spec, attention_pattern: tuple[int, ...]):
+    """Swap only attention ModuleSpecs, avoiding version-specific config patterns."""
+    import copy
+
+    from megatron.core.transformer.attention import SelfAttention
+    from megatron.core.transformer.spec_utils import get_module
+    import mindspeed.core.ssm.gated_delta_net as mindspeed_gdn
+
+    attention_pattern = tuple(attention_pattern)
+    container = transformer_block_spec
+    if not hasattr(container, "layer_specs") and hasattr(container, "submodules"):
+        container = container.submodules
+    layer_specs = getattr(container, "layer_specs", None)
+    if not isinstance(layer_specs, list) or len(layer_specs) != len(attention_pattern):
+        raise TypeError("TransformerBlock spec must expose one layer_specs entry per attention pattern item")
+
+    gdn_template = fa_template = None
+    for layer_spec in layer_specs:
+        attention_spec = layer_spec.submodules.self_attention
+        attention_module = get_module(attention_spec)
+        if attention_module is mindspeed_gdn.GatedDeltaNet and gdn_template is None:
+            gdn_template = attention_spec
+        elif attention_module is SelfAttention and fa_template is None:
+            fa_template = attention_spec
+
+    if any(attention_pattern) and gdn_template is None:
+        raise RuntimeError("default Qwen3.5 spec did not provide a GatedDeltaNet attention template")
+    if not all(attention_pattern) and fa_template is None:
+        raise RuntimeError("default Qwen3.5 spec did not provide a Full SelfAttention template")
+
+    for layer_spec, is_gdn in zip(layer_specs, attention_pattern):
+        layer_spec.submodules.self_attention = copy.deepcopy(gdn_template if is_gdn else fa_template)
+    return transformer_block_spec
 
 
 def assert_attention_pattern(model, expected_pattern: tuple[int, ...]):
