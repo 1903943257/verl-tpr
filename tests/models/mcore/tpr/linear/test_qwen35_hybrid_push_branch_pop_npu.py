@@ -29,6 +29,7 @@ from verl.utils.device import is_torch_npu_available
 from ._gdn_npu_test_utils import (
     AllToAllProbe,
     VOCAB_SIZE,
+    assert_attention_pattern,
     assert_hybrid_architecture,
     gradient_map_diagnostics,
     make_qwen35_model,
@@ -285,6 +286,97 @@ def _connected_split_reference(model, plan: _HybridPlan):
     return _parameter_grads(model), boundary_gradients, loss.detach().cpu(), logprobs
 
 
+def _connected_forward_segment(
+    model,
+    segment,
+    *,
+    past_key_values,
+    initial_gdn_states,
+):
+    """Run one differentiable segment with TPR Stateful wrappers but no DFS executor.
+
+    This is deliberately an A/B reference only: it keeps the parent states
+    connected to autograd and supports pure-GDN models, which the production
+    Hybrid SegmentExecutor currently rejects because it has no FA KV layers.
+    """
+    from verl.experimental.tpr.context import get_tpr_attention_context  # noqa: F401
+    from verl.experimental.tpr.gdn.context import GDNTPRAttentionContext
+    from verl.models.mcore.tpr.context import TPRAttentionContext, use_tpr_attention_context
+    from verl.workers.engine.megatron.tpr.executor import build_suffix_rotary_pos_emb
+
+    has_gdn = any(getattr(module, "tpr_state_kind", None) == "gdn" for module in model.modules())
+    device = next(model.parameters()).device
+    input_ids = segment.token_ids.to(device=device).unsqueeze(0)
+    position_ids = (
+        torch.arange(segment.length, device=device, dtype=torch.long)
+        .add(segment.position_start)
+        .unsqueeze(0)
+    )
+    context_kwargs = dict(
+        prefix_length=segment.prefix_length,
+        suffix_length=segment.length,
+        batch_size=1,
+        past_key_values=past_key_values,
+        suffix_rotary_pos_emb=build_suffix_rotary_pos_emb(
+            model.rotary_pos_emb,
+            prefix_length=segment.position_start,
+            suffix_length=segment.length,
+        ),
+        compact_new_kv=False,
+    )
+    if has_gdn:
+        context = GDNTPRAttentionContext(
+            **context_kwargs,
+            initial_gdn_states=initial_gdn_states,
+            capture_gdn_final_state=True,
+        )
+    else:
+        context = TPRAttentionContext(**context_kwargs)
+
+    with torch.set_grad_enabled(True), use_tpr_attention_context(context):
+        logits = model(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
+    if not isinstance(logits, torch.Tensor) or logits.ndim != 3:
+        raise AssertionError(f"expected logits [batch, sequence, vocab], got {type(logits).__name__}")
+    if tuple(logits.shape[:2]) != (1, segment.length):
+        raise AssertionError(f"unexpected segment logits shape: {tuple(logits.shape)}")
+    return context, logits
+
+
+def _connected_split_reference_direct(model, plan: _HybridPlan):
+    """Materialized-parent/connected-child reference without SegmentExecutor."""
+    model.zero_grad(set_to_none=True)
+    loss_fn = _loss_callback(plan)
+    root = plan.segment_plan.get(0)
+    root_context, root_logits = _connected_forward_segment(
+        model,
+        root,
+        past_key_values={},
+        initial_gdn_states={},
+    )
+    loss, _ = loss_fn(root, root_logits)
+    logprobs = {0: _term_logprobs(root_logits, root, plan).detach().cpu()}
+
+    # Keep the actual graph-connected final states: unlike TPR Push, this
+    # reference must propagate child VJPs directly through the parent forward.
+    gdn_states = dict(getattr(root_context, "new_gdn_states", {}))
+    kv_states = dict(root_context.new_key_values)
+
+    for leaf_id in (1, 2):
+        segment = plan.segment_plan.get(leaf_id)
+        _, leaf_logits = _connected_forward_segment(
+            model,
+            segment,
+            past_key_values=kv_states,
+            initial_gdn_states=gdn_states,
+        )
+        logprobs[leaf_id] = _term_logprobs(leaf_logits, segment, plan).detach().cpu()
+        leaf_loss, _ = loss_fn(segment, leaf_logits)
+        loss = loss + leaf_loss
+
+    loss.backward()
+    return _parameter_grads(model), loss.detach().cpu(), logprobs
+
+
 def _assert_matching_boundary_keys(reference, actual):
     assert reference.keys() == actual.keys(), (
         f"boundary keys differ: missing={reference.keys() - actual.keys()}, "
@@ -507,3 +599,164 @@ def test_full_qwen35_hybrid_push_branch_pop_matches_materialized_paths(runtime, 
         f"boundary_gradients={len(tpr_boundary)} loss={tpr_loss.item():.8f}",
         flush=True,
     )
+
+
+
+@pytest.mark.parametrize(
+    ("case_name", "attention_pattern"),
+    (
+        pytest.param("pure_gdn", (1, 1, 1, 1), id="gdn4"),
+        pytest.param("pure_fa", (0, 0, 0, 0), id="fa4"),
+        pytest.param("hybrid", (1, 1, 1, 0), id="hybrid4-native-connected"),
+    ),
+)
+def test_four_layer_native_vs_connected_attention_patterns(
+    runtime, monkeypatch, case_name, attention_pattern
+):
+    """Isolate Native Full vs Connected Split for pure GDN, pure FA and Hybrid.
+
+    Pattern convention: 1=GDN, 0=Full Attention. No TPR DFS is run here;
+    Connected Split uses the TPR Stateful wrappers with graph-connected parent
+    states, so this test isolates the Native/Connected numerical seam.
+    """
+    from ._gdn_npu_test_utils import make_qwen35_model
+
+    torch.manual_seed(354001)
+    native_model = make_qwen35_model(
+        runtime,
+        cp_size=1,
+        tpr=False,
+        num_layers=4,
+        attention_pattern=attention_pattern,
+    )
+    torch.manual_seed(354002)
+    connected_model = make_qwen35_model(
+        runtime,
+        cp_size=1,
+        tpr=True,
+        num_layers=4,
+        attention_pattern=attention_pattern,
+    )
+    connected_model.load_state_dict(native_model.state_dict(), strict=True)
+
+    expected_gdn, expected_fa = assert_attention_pattern(native_model, attention_pattern)
+    connected_gdn, connected_fa = assert_attention_pattern(connected_model, attention_pattern)
+    assert len(expected_gdn) == len(connected_gdn)
+    assert len(expected_fa) == len(connected_fa)
+
+    plan = _plan(64)
+    with _no_cp_probe(monkeypatch):
+        native_loss, native_logprobs, native_grads = _native_reference(
+            native_model, plan, runtime.device
+        )
+        connected_grads, connected_loss, connected_logprobs = (
+            _connected_split_reference_direct(connected_model, plan)
+        )
+
+    failures = []
+
+    def check(label, fn):
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+            print(f"GATE FAIL {label}: {exc}", flush=True)
+        else:
+            print(f"GATE PASS {label}", flush=True)
+
+    print(
+        f"\n===== FOUR-LAYER {case_name.upper()} NATIVE vs CONNECTED "
+        f"GDN={len(expected_gdn)} FA={len(expected_fa)} =====",
+        flush=True,
+    )
+    print(
+        f"LOSS native={native_loss.item():.9f} connected={connected_loss.item():.9f} "
+        f"abs_diff={abs((native_loss - connected_loss).item()):.9e}",
+        flush=True,
+    )
+    check(
+        "Native vs Connected/loss",
+        lambda: torch.testing.assert_close(connected_loss, native_loss, atol=2e-2, rtol=2e-2),
+    )
+
+    print("===== LOGPROB DIAGNOSTICS =====", flush=True)
+    for segment_id in (0, 1, 2):
+        reference = native_logprobs[segment_id].detach().float()
+        actual = connected_logprobs[segment_id].detach().float()
+        difference = (actual - reference).abs()
+        relative_l2 = (difference.norm() / reference.norm().clamp_min(1e-12)).item()
+        mismatch = ~torch.isclose(actual, reference, atol=8e-2, rtol=2e-2)
+        print(
+            f"seg={segment_id} max_abs={difference.max().item():.8f} "
+            f"rel_l2={relative_l2:.8f} mismatch={mismatch.sum().item()}/{reference.numel()}",
+            flush=True,
+        )
+        check(
+            f"Native vs Connected/logprob/seg={segment_id}",
+            lambda actual=actual, reference=reference: torch.testing.assert_close(
+                actual, reference, atol=8e-2, rtol=2e-2
+            ),
+        )
+
+    print("===== PARAMETER GRADIENTS =====", flush=True)
+    diagnostic = gradient_map_diagnostics(native_grads, connected_grads)
+    metrics = diagnostic.aggregate
+    print(
+        f"Native vs Connected/parameters: ref_norm={metrics.reference_norm:.9e} "
+        f"connected_norm={metrics.actual_norm:.9e} norm_ratio={metrics.norm_ratio:.9f} "
+        f"absolute_l2={metrics.absolute_l2:.9e} relative_l2={metrics.relative_l2:.9e} "
+        f"cosine={metrics.cosine:.9f} "
+        f"worst={diagnostic.worst_name}:{diagnostic.worst.relative_l2:.9e}",
+        flush=True,
+    )
+    check(
+        "Native vs Connected/parameters",
+        lambda: _assert_gradient_diagnostic_close(diagnostic, rtol=0.10, cosine_min=0.995),
+    )
+
+    print("===== PER-LAYER PARAMETER GRADIENTS =====", flush=True)
+    fa_layer_numbers = {layer.layer_number for layer in expected_fa}
+    for layer_index in range(4):
+        prefix = f"decoder.layers.{layer_index}."
+        native_layer = {
+            name: grad for name, grad in native_grads.items() if name.startswith(prefix)
+        }
+        connected_layer = {
+            name: grad for name, grad in connected_grads.items() if name.startswith(prefix)
+        }
+        layer_diagnostic = gradient_map_diagnostics(native_layer, connected_layer)
+        layer_metrics = layer_diagnostic.aggregate
+        layer_type = "FA" if layer_index + 1 in fa_layer_numbers else "GDN"
+        print(
+            f"layer={layer_index + 1} type={layer_type} "
+            f"relative_l2={layer_metrics.relative_l2:.9e} "
+            f"cosine={layer_metrics.cosine:.9f} "
+            f"norm_ratio={layer_metrics.norm_ratio:.9f} "
+            f"worst={layer_diagnostic.worst_name}:"
+            f"{layer_diagnostic.worst.relative_l2:.9e}",
+            flush=True,
+        )
+
+    if failures:
+        pytest.fail(
+            f"{case_name} Native vs Connected gates failed (all gates evaluated):\n"
+            + "\n".join(failures)
+        )
+    print(
+        f"FOUR_LAYER_NATIVE_CONNECTED_PASS case={case_name} "
+        f"GDN={len(expected_gdn)} FA={len(expected_fa)} "
+        f"grad_rel_l2={metrics.relative_l2:.8f} cosine={metrics.cosine:.9f}",
+        flush=True,
+    )
+
+
+def _assert_gradient_diagnostic_close(diagnostic, *, rtol: float, cosine_min: float):
+    metrics = diagnostic.aggregate
+    if metrics.relative_l2 > rtol or metrics.cosine < cosine_min:
+        raise AssertionError(
+            f"gradient mismatch: relative_l2={metrics.relative_l2:.9e} "
+            f"(limit {rtol:.9e}), cosine={metrics.cosine:.9f} "
+            f"(minimum {cosine_min:.9f}), "
+            f"worst={diagnostic.worst_name}:{diagnostic.worst.relative_l2:.9e}"
+        )
+
