@@ -171,11 +171,16 @@ class AllToAllProbe:
         return self.calls.count(direction)
 
 
-def qwen35_config(*, cp_size: int):
+def qwen35_config(
+    *,
+    cp_size: int,
+    num_layers: int = 24,
+    attention_pattern: tuple[int, ...] | None = None,
+):
     from megatron.core.transformer.transformer_config import TransformerConfig
 
     return TransformerConfig(
-        num_layers=24,
+        num_layers=num_layers,
         hidden_size=HIDDEN_SIZE,
         ffn_hidden_size=3584,
         num_attention_heads=8,
@@ -187,7 +192,7 @@ def qwen35_config(*, cp_size: int):
         linear_num_key_heads=16,
         linear_num_value_heads=16,
         experimental_attention_variant="gated_delta_net",
-        linear_attention_freq=4,
+        linear_attention_freq=4 if attention_pattern is None else list(attention_pattern),
         attention_output_gate=True,
         normalization="RMSNorm",
         layernorm_epsilon=1e-6,
@@ -217,17 +222,34 @@ def qwen35_config(*, cp_size: int):
     )
 
 
-def make_qwen35_model(runtime, *, cp_size: int, tpr: bool = False, num_layers: int = 24):
-    """Build the native or current-branch TPR Qwen3.5 Hybrid model."""
+def make_qwen35_model(
+    runtime,
+    *,
+    cp_size: int,
+    tpr: bool = False,
+    num_layers: int = 24,
+    attention_pattern: tuple[int, ...] | None = None,
+):
+    """Build native or TPR Qwen3.5 models with an explicit per-layer attention pattern."""
     from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
         get_transformer_block_with_experimental_attention_variant_spec,
     )
     from megatron.core.models.gpt.gpt_model import GPTModel
 
-    config = qwen35_config(cp_size=cp_size)
     if num_layers not in (4, 24):
         raise ValueError("the migrated test helper supports 4-layer and 24-layer models")
-    config.num_layers = num_layers
+    if attention_pattern is not None:
+        attention_pattern = tuple(attention_pattern)
+        if len(attention_pattern) != num_layers or any(value not in (0, 1) for value in attention_pattern):
+            raise ValueError(
+                "attention_pattern must contain one 0/1 entry per layer "
+                "(1=GDN, 0=Full Attention)"
+            )
+    config = qwen35_config(
+        cp_size=cp_size,
+        num_layers=num_layers,
+        attention_pattern=attention_pattern,
+    )
     spec = get_transformer_block_with_experimental_attention_variant_spec(config)
     if tpr:
         if cp_size not in (1, 2):
@@ -257,6 +279,41 @@ def make_qwen35_model(runtime, *, cp_size: int, tpr: bool = False, num_layers: i
             module.tp_group = runtime.tp_group
     model.train()
     return model
+
+
+def assert_attention_pattern(model, expected_pattern: tuple[int, ...]):
+    """Assert the concrete GDN/Full-Attention module type at every layer.
+
+    Pattern convention matches Megatron's linear_attention_freq list:
+    1 = GatedDeltaNet, 0 = Full SelfAttention.
+    """
+    import mindspeed.core.ssm.gated_delta_net as mindspeed_gdn
+    from megatron.core.transformer.attention import SelfAttention
+
+    layers = tuple(model.decoder.layers)
+    expected_pattern = tuple(expected_pattern)
+    if len(layers) != len(expected_pattern):
+        raise AssertionError(
+            f"attention pattern has {len(expected_pattern)} entries for {len(layers)} layers"
+        )
+    gdn_layers, fa_layers, actual_pattern = [], [], []
+    for index, layer in enumerate(layers):
+        module = layer.self_attention
+        if isinstance(module, mindspeed_gdn.GatedDeltaNet):
+            actual_pattern.append(1)
+            gdn_layers.append(layer)
+        elif isinstance(module, SelfAttention):
+            actual_pattern.append(0)
+            fa_layers.append(layer)
+        else:
+            raise AssertionError(
+                f"layer {index + 1} uses unsupported attention module {type(module).__name__}"
+            )
+    if tuple(actual_pattern) != expected_pattern:
+        raise AssertionError(
+            f"attention pattern mismatch: expected={expected_pattern}, actual={tuple(actual_pattern)}"
+        )
+    return tuple(gdn_layers), tuple(fa_layers)
 
 
 def assert_hybrid_architecture(model):
