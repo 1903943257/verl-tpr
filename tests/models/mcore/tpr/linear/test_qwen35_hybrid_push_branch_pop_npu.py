@@ -896,9 +896,9 @@ def test_four_layer_native_vs_connected_attention_patterns(
     connected_grads, connected_loss, connected_logprobs = connected_run1
     connected_grads_2, connected_loss_2, connected_logprobs_2 = connected_run2
 
-    print("===== SELF REPEATABILITY: NATIVE RUN1 vs RUN2 =====", flush=True)
+    print("===== SELF REPEATABILITY: BASE / NATIVE FULL RUN1 vs RUN2 =====", flush=True)
     _report_repeatability(
-        "Native self-repeat",
+        "Base / Native Full self-repeat",
         native_loss,
         native_logprobs,
         native_grads,
