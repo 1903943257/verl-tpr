@@ -1005,15 +1005,50 @@ def _report_single_block_repeatability(label, first, second):
 def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypatch):
     """Compare one complete GDN TransformerLayer, including FFN and residuals."""
     attention_pattern = (1,)
-    # Match the seeds used by the 4-layer pure-GDN ablation so the
-    # one-layer model isolates depth while keeping layer-1 initialization aligned.
+    # Build a 4-layer pure-GDN source model with the exact ablation seed.
+    # Copy every shared tensor into the 1-layer model so layer-1 weights,
+    # embeddings and final normalization are controlled exactly, not just by seed.
     _seed_model_parallel(354001)
+    four_layer_source = make_qwen35_model(
+        runtime,
+        cp_size=1,
+        tpr=False,
+        num_layers=4,
+        attention_pattern=(1, 1, 1, 1),
+    )
+    source_state = {
+        name: tensor.detach().cpu().clone()
+        for name, tensor in four_layer_source.state_dict().items()
+    }
+    del four_layer_source
+    if hasattr(torch.npu, "empty_cache"):
+        torch.npu.empty_cache()
+
     native_model = make_qwen35_model(
         runtime,
         cp_size=1,
         tpr=False,
         num_layers=1,
         attention_pattern=attention_pattern,
+    )
+    one_layer_state = native_model.state_dict()
+    missing_shared = [
+        name for name, tensor in one_layer_state.items()
+        if name not in source_state or source_state[name].shape != tensor.shape
+    ]
+    if missing_shared:
+        raise AssertionError(
+            "one-layer model has tensors that cannot be copied from the 4-layer "
+            f"source model: {missing_shared}"
+        )
+    native_model.load_state_dict(
+        {name: source_state[name] for name in one_layer_state},
+        strict=True,
+    )
+    print(
+        f"WEIGHT CONTROL: copied {len(one_layer_state)} tensors from "
+        "the 4-layer pure-GDN initialization",
+        flush=True,
     )
     _seed_model_parallel(354002)
     connected_model = make_qwen35_model(
