@@ -924,18 +924,14 @@ def _report_single_block_trace(native_trace, connected_trace, prefix_length):
                 native_2[value_name][:prefix_length],
                 connected_root[value_name],
             )
-            native_prefix_grad_1 = native_1[f"{value_name}_grad"][:prefix_length]
-            native_prefix_grad_2 = native_2[f"{value_name}_grad"][:prefix_length]
+            native_grad_1 = native_1[f"{value_name}_grad"]
+            native_grad_2 = native_2[f"{value_name}_grad"]
             connected_prefix_grad = connected_root[f"{value_name}_grad"]
-            if (
-                native_prefix_grad_1 is None
-                or native_prefix_grad_2 is None
-                or connected_prefix_grad is None
-            ):
+            if native_grad_1 is None or native_grad_2 is None or connected_prefix_grad is None:
                 prefix_bwd = "grad_missing"
             else:
                 prefix_bwd = _trace_pair_text(
-                    native_prefix_grad_1 + native_prefix_grad_2,
+                    native_grad_1[:prefix_length] + native_grad_2[:prefix_length],
                     connected_prefix_grad,
                 )
 
@@ -954,13 +950,15 @@ def _report_single_block_trace(native_trace, connected_trace, prefix_length):
                 ]
                 native_suffix_value = native_record[value_name][prefix_length:]
                 connected_suffix_value = connected_record[value_name]
-                native_suffix_grad = native_record[f"{value_name}_grad"][prefix_length:]
+                native_grad = native_record[f"{value_name}_grad"]
                 connected_suffix_grad = connected_record[f"{value_name}_grad"]
                 forward = _trace_pair_text(native_suffix_value, connected_suffix_value)
                 backward = (
                     "grad_missing"
-                    if native_suffix_grad is None or connected_suffix_grad is None
-                    else _trace_pair_text(native_suffix_grad, connected_suffix_grad)
+                    if native_grad is None or connected_suffix_grad is None
+                    else _trace_pair_text(
+                        native_grad[prefix_length:], connected_suffix_grad
+                    )
                 )
                 print(
                     f"component={component} tensor={value_name} suffix={leaf_id} "
@@ -1075,12 +1073,14 @@ def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypa
 
     native_loss, native_logprobs, native_grads = native_run1
     connected_loss, connected_logprobs, connected_grads = connected_run1
+    loss_abs_diff = abs((native_loss - connected_loss).item())
     print(
         f"LOSS native={native_loss.item():.9f} "
         f"connected={connected_loss.item():.9f} "
-        f"abs_diff={abs((native_loss - connected_loss).item()):.9e}",
+        f"abs_diff={loss_abs_diff:.9e}",
         flush=True,
     )
+    torch.testing.assert_close(connected_loss, native_loss, atol=2e-2, rtol=2e-2)
     for segment_id in (0, 1, 2):
         relative_l2, cosine, max_abs = _trace_pair_metrics(
             native_logprobs[segment_id], connected_logprobs[segment_id]
@@ -1090,6 +1090,12 @@ def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypa
             f"relative_l2={relative_l2:.9e} cosine={cosine:.9f} "
             f"max_abs={max_abs:.9e}",
             flush=True,
+        )
+        torch.testing.assert_close(
+            connected_logprobs[segment_id],
+            native_logprobs[segment_id],
+            atol=8e-2,
+            rtol=2e-2,
         )
 
     diagnostic = gradient_map_diagnostics(native_grads, connected_grads)
