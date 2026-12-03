@@ -1216,7 +1216,7 @@ def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypa
         prefix_length=plan.segment_plan.get(0).length,
     )
 
-    assert_gradient_maps_close(native_grads, connected_grads, rtol=0.10, cosine_min=0.995)
+    _assert_gradient_diagnostic_close(diagnostic, rtol=0.10, cosine_min=0.995)
     print(
         "SINGLE_GDN_FULL_BLOCK_NATIVE_CONNECTED_PASS "
         f"grad_rel_l2={metrics.relative_l2:.8f} cosine={metrics.cosine:.9f}",
