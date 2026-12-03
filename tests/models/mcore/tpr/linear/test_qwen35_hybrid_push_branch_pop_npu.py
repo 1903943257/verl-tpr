@@ -1016,10 +1016,7 @@ def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypa
         num_layers=4,
         attention_pattern=(1, 1, 1, 1),
     )
-    source_state = {
-        name: tensor.detach().cpu().clone()
-        for name, tensor in four_layer_source.state_dict().items()
-    }
+    source_state = four_layer_source.state_dict()
     del four_layer_source
     if hasattr(torch.npu, "empty_cache"):
         torch.npu.empty_cache()
@@ -1032,24 +1029,50 @@ def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypa
         attention_pattern=attention_pattern,
     )
     one_layer_state = native_model.state_dict()
-    missing_shared = [
-        name for name, tensor in one_layer_state.items()
-        if name not in source_state or source_state[name].shape != tensor.shape
-    ]
+    copy_state = {}
+    missing_shared = []
+    for name, target_value in one_layer_state.items():
+        if name not in source_state:
+            missing_shared.append(f"{name}: missing from 4-layer source")
+            continue
+        source_value = source_state[name]
+        if isinstance(target_value, torch.Tensor):
+            if not isinstance(source_value, torch.Tensor):
+                missing_shared.append(f"{name}: source is {type(source_value).__name__}")
+                continue
+            if source_value.shape != target_value.shape:
+                missing_shared.append(
+                    f"{name}: source shape={tuple(source_value.shape)} "
+                    f"target shape={tuple(target_value.shape)}"
+                )
+                continue
+            copy_state[name] = source_value.detach().cpu().clone()
+        else:
+            if isinstance(source_value, torch.Tensor) or type(source_value) is not type(target_value):
+                missing_shared.append(
+                    f"{name}: incompatible non-tensor state "
+                    f"{type(source_value).__name__} vs {type(target_value).__name__}"
+                )
+                continue
+            # Preserve matching auxiliary state entries (e.g. None-valued
+            # extra-state entries) instead of assuming every state_dict value
+            # is a Tensor.
+            copy_state[name] = source_value
+
     if missing_shared:
         raise AssertionError(
-            "one-layer model has tensors that cannot be copied from the 4-layer "
-            f"source model: {missing_shared}"
+            "one-layer model has state entries that cannot be copied from the "
+            f"4-layer source model: {missing_shared}"
         )
-    native_model.load_state_dict(
-        {name: source_state[name] for name in one_layer_state},
-        strict=True,
-    )
+    native_model.load_state_dict(copy_state, strict=True)
+    tensor_count = sum(isinstance(value, torch.Tensor) for value in copy_state.values())
+    auxiliary_count = len(copy_state) - tensor_count
     print(
-        f"WEIGHT CONTROL: copied {len(one_layer_state)} tensors from "
-        "the 4-layer pure-GDN initialization",
+        f"WEIGHT CONTROL: copied {tensor_count} tensors and {auxiliary_count} "
+        "auxiliary state entries from the 4-layer pure-GDN initialization",
         flush=True,
     )
+    del source_state, copy_state
     _seed_model_parallel(354002)
     connected_model = make_qwen35_model(
         runtime,
