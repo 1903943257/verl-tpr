@@ -788,3 +788,363 @@ def _assert_gradient_diagnostic_close(diagnostic, *, rtol: float, cosine_min: fl
             f"worst={diagnostic.worst_name}:{diagnostic.worst.relative_l2:.9e}"
         )
 
+
+
+class _SingleBlockTrace:
+    """Trace GDN, FFN and whole TransformerLayer input/output VJPs."""
+
+    def __init__(self, model):
+        self.records = {}
+        self.active_tag = None
+        self.handles = []
+        layer = model.decoder.layers[0]
+        modules = {
+            "block": layer,
+            "gdn": layer.self_attention,
+            "ffn": layer.mlp,
+        }
+        for component, module in modules.items():
+            self.handles.append(
+                module.register_forward_hook(
+                    self._make_hook(component),
+                    with_kwargs=True,
+                )
+            )
+
+    @classmethod
+    def _first_tensor(cls, value):
+        if isinstance(value, torch.Tensor):
+            return value
+        if isinstance(value, dict):
+            for item in value.values():
+                tensor = cls._first_tensor(item)
+                if tensor is not None:
+                    return tensor
+        if isinstance(value, (tuple, list)):
+            for item in value:
+                tensor = cls._first_tensor(item)
+                if tensor is not None:
+                    return tensor
+        return None
+
+    def _make_hook(self, component):
+        def hook(module, inputs, kwargs, output):
+            if self.active_tag is None:
+                return
+            input_tensor = None
+            if inputs:
+                input_tensor = self._first_tensor(inputs)
+            if input_tensor is None and "hidden_states" in kwargs:
+                input_tensor = self._first_tensor(kwargs["hidden_states"])
+            if input_tensor is None:
+                input_tensor = self._first_tensor(kwargs)
+            output_tensor = self._first_tensor(output)
+            if input_tensor is None or output_tensor is None:
+                raise RuntimeError(
+                    f"cannot trace {component}: "
+                    f"positional_args={len(inputs)}, keyword_args={tuple(kwargs)}"
+                )
+            if input_tensor.requires_grad:
+                input_tensor.retain_grad()
+            if output_tensor.requires_grad:
+                output_tensor.retain_grad()
+            key = (self.active_tag, component)
+            if key in self.records:
+                raise RuntimeError(f"duplicate trace record: {key}")
+            self.records[key] = {
+                "input": input_tensor,
+                "output": output_tensor,
+            }
+
+        return hook
+
+    @contextmanager
+    def capture(self, tag):
+        previous = self.active_tag
+        self.active_tag = tag
+        try:
+            yield
+        finally:
+            self.active_tag = previous
+
+    def freeze_to_cpu(self):
+        for record in self.records.values():
+            for name in ("input", "output"):
+                tensor = record[name]
+                grad = tensor.grad
+                record[name] = tensor.detach().cpu().clone()
+                record[f"{name}_grad"] = (
+                    None if grad is None else grad.detach().cpu().clone()
+                )
+
+    def close(self):
+        for handle in self.handles:
+            handle.remove()
+        self.handles.clear()
+
+
+def _trace_pair_metrics(reference, actual):
+    reference = reference.detach().float().cpu().reshape(-1)
+    actual = actual.detach().float().cpu().reshape(-1)
+    if reference.shape != actual.shape:
+        raise AssertionError(
+            f"trace shape mismatch: {tuple(reference.shape)} vs {tuple(actual.shape)}"
+        )
+    diff = actual - reference
+    ref_norm = torch.linalg.vector_norm(reference).item()
+    actual_norm = torch.linalg.vector_norm(actual).item()
+    diff_norm = torch.linalg.vector_norm(diff).item()
+    cosine = torch.dot(reference, actual).item() / max(ref_norm * actual_norm, 1e-24)
+    if ref_norm == 0.0 and actual_norm == 0.0:
+        cosine = 1.0
+    return diff_norm / max(ref_norm, 1e-24), cosine, diff.abs().max().item()
+
+
+def _trace_pair_text(reference, actual):
+    relative_l2, cosine, max_abs = _trace_pair_metrics(reference, actual)
+    return f"rel_l2={relative_l2:.6e},cos={cosine:.9f},max_abs={max_abs:.6e}"
+
+
+def _report_single_block_trace(native_trace, connected_trace, prefix_length):
+    print(
+        "===== SINGLE GDN BLOCK TRACE: GDN / FFN / RESIDUAL BLOCK =====",
+        flush=True,
+    )
+    for component in ("gdn", "ffn", "block"):
+        for value_name in ("input", "output"):
+            native_1 = native_trace.records[(f"native_leaf1", component)]
+            native_2 = native_trace.records[(f"native_leaf2", component)]
+            connected_root = connected_trace.records[(f"connected_root", component)]
+
+            prefix_fwd_1 = _trace_pair_text(
+                native_1[value_name][:prefix_length],
+                connected_root[value_name],
+            )
+            prefix_fwd_2 = _trace_pair_text(
+                native_2[value_name][:prefix_length],
+                connected_root[value_name],
+            )
+            native_prefix_grad_1 = native_1[f"{value_name}_grad"][:prefix_length]
+            native_prefix_grad_2 = native_2[f"{value_name}_grad"][:prefix_length]
+            connected_prefix_grad = connected_root[f"{value_name}_grad"]
+            if (
+                native_prefix_grad_1 is None
+                or native_prefix_grad_2 is None
+                or connected_prefix_grad is None
+            ):
+                prefix_bwd = "grad_missing"
+            else:
+                prefix_bwd = _trace_pair_text(
+                    native_prefix_grad_1 + native_prefix_grad_2,
+                    connected_prefix_grad,
+                )
+
+            print(
+                f"component={component} tensor={value_name} "
+                f"prefix_fwd_native1_vs_connected=({prefix_fwd_1}) "
+                f"prefix_fwd_native2_vs_connected=({prefix_fwd_2}) "
+                f"prefix_bwd_sum_native_vs_connected=({prefix_bwd})",
+                flush=True,
+            )
+
+            for leaf_id in (1, 2):
+                native_record = native_trace.records[(f"native_leaf{leaf_id}", component)]
+                connected_record = connected_trace.records[
+                    (f"connected_leaf{leaf_id}", component)
+                ]
+                native_suffix_value = native_record[value_name][prefix_length:]
+                connected_suffix_value = connected_record[value_name]
+                native_suffix_grad = native_record[f"{value_name}_grad"][prefix_length:]
+                connected_suffix_grad = connected_record[f"{value_name}_grad"]
+                forward = _trace_pair_text(native_suffix_value, connected_suffix_value)
+                backward = (
+                    "grad_missing"
+                    if native_suffix_grad is None or connected_suffix_grad is None
+                    else _trace_pair_text(native_suffix_grad, connected_suffix_grad)
+                )
+                print(
+                    f"component={component} tensor={value_name} suffix={leaf_id} "
+                    f"forward=({forward}) backward=({backward})",
+                    flush=True,
+                )
+
+
+def _report_single_block_repeatability(label, first, second):
+    loss_first, logprobs_first, grads_first = first
+    loss_second, logprobs_second, grads_second = second
+    loss_abs = abs((loss_second - loss_first).item())
+    print(
+        f"{label}/loss abs_diff={loss_abs:.9e}",
+        flush=True,
+    )
+    for segment_id in (0, 1, 2):
+        relative_l2, cosine, max_abs = _trace_pair_metrics(
+            logprobs_first[segment_id], logprobs_second[segment_id]
+        )
+        print(
+            f"{label}/logprob/seg={segment_id} "
+            f"relative_l2={relative_l2:.9e} cosine={cosine:.9f} "
+            f"max_abs={max_abs:.9e}",
+            flush=True,
+        )
+    diagnostic = gradient_map_diagnostics(grads_first, grads_second)
+    metrics = diagnostic.aggregate
+    print(
+        f"{label}/parameters relative_l2={metrics.relative_l2:.9e} "
+        f"cosine={metrics.cosine:.9f} norm_ratio={metrics.norm_ratio:.9f}",
+        flush=True,
+    )
+
+
+def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypatch):
+    """Compare one complete GDN TransformerLayer, including FFN and residuals."""
+    attention_pattern = (1,)
+    torch.manual_seed(354101)
+    native_model = make_qwen35_model(
+        runtime,
+        cp_size=1,
+        tpr=False,
+        num_layers=1,
+        attention_pattern=attention_pattern,
+    )
+    torch.manual_seed(354102)
+    connected_model = make_qwen35_model(
+        runtime,
+        cp_size=1,
+        tpr=True,
+        num_layers=1,
+        attention_pattern=attention_pattern,
+    )
+    connected_model.load_state_dict(native_model.state_dict(), strict=True)
+
+    native_gdn, native_fa = assert_attention_pattern(native_model, attention_pattern)
+    connected_gdn, connected_fa = assert_attention_pattern(
+        connected_model, attention_pattern
+    )
+    assert len(native_model.decoder.layers) == 1
+    assert len(native_gdn) == len(connected_gdn) == 1
+    assert len(native_fa) == len(connected_fa) == 0
+    assert native_model.config.attention_dropout == native_model.config.hidden_dropout == 0
+
+    plan = _plan(64)
+    native_trace = _SingleBlockTrace(native_model)
+    connected_trace = _SingleBlockTrace(connected_model)
+    try:
+        with _no_cp_probe(monkeypatch):
+            native_run1_raw = _native_reference(
+                native_model,
+                plan,
+                runtime.device,
+                layer_trace=native_trace,
+                trace_prefix="native",
+            )
+            native_trace.freeze_to_cpu()
+            native_run2_raw = _native_reference(native_model, plan, runtime.device)
+
+            connected_grads_1, connected_loss_1, connected_logprobs_1 = (
+                _connected_split_reference_direct(
+                    connected_model,
+                    plan,
+                    layer_trace=connected_trace,
+                    trace_prefix="connected",
+                )
+            )
+            connected_trace.freeze_to_cpu()
+            connected_grads_2, connected_loss_2, connected_logprobs_2 = (
+                _connected_split_reference_direct(connected_model, plan)
+            )
+    finally:
+        native_trace.close()
+        connected_trace.close()
+
+    native_run1 = native_run1_raw
+    native_run2 = native_run2_raw
+    connected_run1 = (connected_loss_1, connected_logprobs_1, connected_grads_1)
+    connected_run2 = (connected_loss_2, connected_logprobs_2, connected_grads_2)
+
+    print(
+        "\\n===== SINGLE FULL GDN TRANSFORMER BLOCK: GDN + FFN + RESIDUAL =====",
+        flush=True,
+    )
+    print("===== BASE / NATIVE FULL SELF-REPEAT =====", flush=True)
+    _report_single_block_repeatability("Base self-repeat", native_run1, native_run2)
+    print("===== CONNECTED SELF-REPEAT =====", flush=True)
+    _report_single_block_repeatability(
+        "Connected self-repeat", connected_run1, connected_run2
+    )
+
+    native_loss, native_logprobs, native_grads = native_run1
+    connected_loss, connected_logprobs, connected_grads = connected_run1
+    print(
+        f"LOSS native={native_loss.item():.9f} "
+        f"connected={connected_loss.item():.9f} "
+        f"abs_diff={abs((native_loss - connected_loss).item()):.9e}",
+        flush=True,
+    )
+    for segment_id in (0, 1, 2):
+        relative_l2, cosine, max_abs = _trace_pair_metrics(
+            native_logprobs[segment_id], connected_logprobs[segment_id]
+        )
+        print(
+            f"Native vs Connected/logprob/seg={segment_id} "
+            f"relative_l2={relative_l2:.9e} cosine={cosine:.9f} "
+            f"max_abs={max_abs:.9e}",
+            flush=True,
+        )
+
+    diagnostic = gradient_map_diagnostics(native_grads, connected_grads)
+    metrics = diagnostic.aggregate
+    print(
+        f"Native vs Connected/all_parameters relative_l2={metrics.relative_l2:.9e} "
+        f"cosine={metrics.cosine:.9f} norm_ratio={metrics.norm_ratio:.9f} "
+        f"worst={diagnostic.worst_name}:{diagnostic.worst.relative_l2:.9e}",
+        flush=True,
+    )
+
+    block_prefix = "decoder.layers.0."
+    groups = {
+        "GDN": {
+            name for name in native_grads
+            if name.startswith(f"{block_prefix}self_attention.")
+        },
+        "FFN": {
+            name for name in native_grads
+            if name.startswith(f"{block_prefix}mlp.")
+        },
+    }
+    groups["BlockNorm_Other"] = {
+        name for name in native_grads
+        if name.startswith(block_prefix)
+        and all(name not in names for names in groups.values())
+    }
+    for group_name, names in groups.items():
+        if not names:
+            print(f"Native vs Connected/{group_name}: no parameters", flush=True)
+            continue
+        group_diagnostic = gradient_map_diagnostics(
+            {name: native_grads[name] for name in names},
+            {name: connected_grads[name] for name in names},
+        )
+        group_metrics = group_diagnostic.aggregate
+        print(
+            f"Native vs Connected/{group_name} tensors={len(names)} "
+            f"relative_l2={group_metrics.relative_l2:.9e} "
+            f"cosine={group_metrics.cosine:.9f} "
+            f"norm_ratio={group_metrics.norm_ratio:.9f} "
+            f"worst={group_diagnostic.worst_name}:"
+            f"{group_diagnostic.worst.relative_l2:.9e}",
+            flush=True,
+        )
+
+    _report_single_block_trace(
+        native_trace,
+        connected_trace,
+        prefix_length=plan.segment_plan.get(0).length,
+    )
+
+    assert_gradient_maps_close(native_grads, connected_grads, rtol=0.10, cosine_min=0.995)
+    print(
+        "SINGLE_GDN_FULL_BLOCK_NATIVE_CONNECTED_PASS "
+        f"grad_rel_l2={metrics.relative_l2:.8f} cosine={metrics.cosine:.9f}",
+        flush=True,
+    )
