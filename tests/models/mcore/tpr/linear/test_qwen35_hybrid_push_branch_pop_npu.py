@@ -47,6 +47,14 @@ class _HybridPlan:
     total_loss_weight: float
 
 
+def _seed_model_parallel(seed: int):
+    """Reset both the default generator and Megatron model-parallel RNG tracker."""
+    torch.manual_seed(seed)
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+    model_parallel_cuda_manual_seed(seed)
+
+
 def _plan(length: int = 64) -> _HybridPlan:
     from verl.workers.engine.megatron.tpr.tree import SegmentPlan, SegmentSpec
 
@@ -648,7 +656,7 @@ def test_four_layer_native_vs_connected_attention_patterns(
     Connected Split uses the TPR Stateful wrappers with graph-connected parent
     states, so this test isolates the Native/Connected numerical seam.
     """
-    torch.manual_seed(354001)
+    _seed_model_parallel(354001)
     native_model = make_qwen35_model(
         runtime,
         cp_size=1,
@@ -656,7 +664,7 @@ def test_four_layer_native_vs_connected_attention_patterns(
         num_layers=4,
         attention_pattern=attention_pattern,
     )
-    torch.manual_seed(354002)
+    _seed_model_parallel(354002)
     connected_model = make_qwen35_model(
         runtime,
         cp_size=1,
@@ -999,7 +1007,7 @@ def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypa
     attention_pattern = (1,)
     # Match the seeds used by the 4-layer pure-GDN ablation so the
     # one-layer model isolates depth while keeping layer-1 initialization aligned.
-    torch.manual_seed(354001)
+    _seed_model_parallel(354001)
     native_model = make_qwen35_model(
         runtime,
         cp_size=1,
@@ -1007,7 +1015,7 @@ def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypa
         num_layers=1,
         attention_pattern=attention_pattern,
     )
-    torch.manual_seed(354002)
+    _seed_model_parallel(354002)
     connected_model = make_qwen35_model(
         runtime,
         cp_size=1,
