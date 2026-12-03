@@ -155,7 +155,14 @@ def _make_executor(model, plan: _HybridPlan, executor_cls=None):
     )
 
 
-def _native_reference(model, plan: _HybridPlan, device):
+def _native_reference(
+    model,
+    plan: _HybridPlan,
+    device,
+    *,
+    layer_trace=None,
+    trace_prefix="native",
+):
     model.zero_grad(set_to_none=True)
     prefix_length = plan.segment_plan.get(0).length
     losses = []
@@ -165,7 +172,12 @@ def _native_reference(model, plan: _HybridPlan, device):
         suffix = plan.segment_plan.get(leaf_id).token_ids
         tokens = torch.cat((prefix, suffix)).to(device)
         positions = torch.arange(tokens.numel(), device=device).unsqueeze(0)
-        logits = model(tokens.unsqueeze(0), positions, attention_mask=None)
+        trace_scope = (
+            layer_trace.capture(f"{trace_prefix}_leaf{leaf_id}")
+            if layer_trace is not None else nullcontext()
+        )
+        with trace_scope:
+            logits = model(tokens.unsqueeze(0), positions, attention_mask=None)
         assert logits.shape == (1, tokens.numel(), VOCAB_SIZE)
         loss = F.cross_entropy(
             logits[0, :-1].float(), tokens[1:], reduction="sum"
@@ -292,6 +304,8 @@ def _connected_forward_segment(
     *,
     past_key_values,
     initial_gdn_states,
+    layer_trace=None,
+    trace_tag=None,
 ):
     """Run one differentiable segment with TPR Stateful wrappers but no DFS executor.
 
@@ -334,7 +348,11 @@ def _connected_forward_segment(
     else:
         context = TPRAttentionContext(**context_kwargs)
 
-    with torch.set_grad_enabled(True), use_tpr_attention_context(context):
+    trace_scope = (
+        layer_trace.capture(trace_tag)
+        if layer_trace is not None and trace_tag is not None else nullcontext()
+    )
+    with trace_scope, torch.set_grad_enabled(True), use_tpr_attention_context(context):
         logits = model(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
     if not isinstance(logits, torch.Tensor) or logits.ndim != 3:
         raise AssertionError(f"expected logits [batch, sequence, vocab], got {type(logits).__name__}")
@@ -343,7 +361,13 @@ def _connected_forward_segment(
     return context, logits
 
 
-def _connected_split_reference_direct(model, plan: _HybridPlan):
+def _connected_split_reference_direct(
+    model,
+    plan: _HybridPlan,
+    *,
+    layer_trace=None,
+    trace_prefix="connected",
+):
     """Materialized-parent/connected-child reference without SegmentExecutor."""
     model.zero_grad(set_to_none=True)
     loss_fn = _loss_callback(plan)
@@ -353,6 +377,8 @@ def _connected_split_reference_direct(model, plan: _HybridPlan):
         root,
         past_key_values={},
         initial_gdn_states={},
+        layer_trace=layer_trace,
+        trace_tag=f"{trace_prefix}_root",
     )
     loss, _ = loss_fn(root, root_logits)
     logprobs = {0: _term_logprobs(root_logits, root, plan).detach().cpu()}
@@ -369,6 +395,8 @@ def _connected_split_reference_direct(model, plan: _HybridPlan):
             segment,
             past_key_values=kv_states,
             initial_gdn_states=gdn_states,
+            layer_trace=layer_trace,
+            trace_tag=f"{trace_prefix}_leaf{leaf_id}",
         )
         logprobs[leaf_id] = _term_logprobs(leaf_logits, segment, plan).detach().cpu()
         leaf_loss, _ = loss_fn(segment, leaf_logits)
