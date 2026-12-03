@@ -997,7 +997,9 @@ def _report_single_block_repeatability(label, first, second):
 def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypatch):
     """Compare one complete GDN TransformerLayer, including FFN and residuals."""
     attention_pattern = (1,)
-    torch.manual_seed(354101)
+    # Match the seeds used by the 4-layer pure-GDN ablation so the
+    # one-layer model isolates depth while keeping layer-1 initialization aligned.
+    torch.manual_seed(354001)
     native_model = make_qwen35_model(
         runtime,
         cp_size=1,
@@ -1005,7 +1007,7 @@ def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypa
         num_layers=1,
         attention_pattern=attention_pattern,
     )
-    torch.manual_seed(354102)
+    torch.manual_seed(354002)
     connected_model = make_qwen35_model(
         runtime,
         cp_size=1,
