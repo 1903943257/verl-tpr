@@ -231,8 +231,8 @@ def make_qwen35_model(
     )
     from megatron.core.models.gpt.gpt_model import GPTModel
 
-    if num_layers not in (4, 24):
-        raise ValueError("the migrated test helper supports 4-layer and 24-layer models")
+    if num_layers not in (1, 4, 24):
+        raise ValueError("the migrated test helper supports 1-layer, 4-layer and 24-layer models")
     if attention_pattern is not None:
         attention_pattern = tuple(attention_pattern)
         if len(attention_pattern) != num_layers or any(
