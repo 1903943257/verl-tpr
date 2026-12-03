@@ -104,200 +104,6 @@ def _parameter_grads(model) -> dict[str, torch.Tensor]:
     return result
 
 
-class _LayerTrace:
-    """Capture TransformerLayer input/output activations and their backward gradients."""
-
-    def __init__(self, model):
-        self.records = {}
-        self.active_tag = None
-        self.handles = []
-        for index, layer in enumerate(model.decoder.layers):
-            # Megatron may invoke TransformerLayer with hidden_states as a
-            # keyword argument. with_kwargs=True is required to observe it.
-            self.handles.append(
-                layer.register_forward_hook(self._make_hook(index), with_kwargs=True)
-            )
-
-    @staticmethod
-    def _first_tensor(value, *, where):
-        if isinstance(value, torch.Tensor):
-            return value
-        if isinstance(value, (tuple, list)):
-            for item in value:
-                if isinstance(item, torch.Tensor):
-                    return item
-        raise TypeError(f"{where} did not contain a Tensor: {type(value).__name__}")
-
-    def _make_hook(self, layer_index):
-        def hook(module, inputs, kwargs, output):
-            if self.active_tag is None:
-                return
-            if inputs:
-                input_value = inputs[0]
-            elif "hidden_states" in kwargs:
-                input_value = kwargs["hidden_states"]
-            else:
-                raise RuntimeError(
-                    f"layer {layer_index + 1} input not found: "
-                    f"positional_args={len(inputs)}, keyword_args={tuple(kwargs)}"
-                )
-            layer_input = self._first_tensor(input_value, where="TransformerLayer input")
-            layer_output = self._first_tensor(output, where="TransformerLayer output")
-            if torch.is_grad_enabled():
-                if layer_input.requires_grad:
-                    layer_input.retain_grad()
-                if layer_output.requires_grad:
-                    layer_output.retain_grad()
-            key = (self.active_tag, layer_index)
-            if key in self.records:
-                raise RuntimeError(f"duplicate layer trace record: {key}")
-            self.records[key] = {"input": layer_input, "output": layer_output}
-        return hook
-
-    @contextmanager
-    def capture(self, tag):
-        previous = self.active_tag
-        self.active_tag = tag
-        try:
-            yield
-        finally:
-            self.active_tag = previous
-
-    def close(self):
-        for handle in self.handles:
-            handle.remove()
-        self.handles.clear()
-
-
-def _tensor_pair_metrics(reference, actual):
-    left = reference.detach().float().cpu().reshape(-1)
-    right = actual.detach().float().cpu().reshape(-1)
-    if left.shape != right.shape:
-        raise AssertionError(f"tensor trace shape mismatch: {tuple(left.shape)} vs {tuple(right.shape)}")
-    ref_norm = torch.linalg.vector_norm(left).item()
-    actual_norm = torch.linalg.vector_norm(right).item()
-    diff_norm = torch.linalg.vector_norm(right - left).item()
-    cosine = torch.dot(left, right).item() / max(ref_norm * actual_norm, 1e-24)
-    if ref_norm == 0.0 and actual_norm == 0.0:
-        cosine = 1.0
-    return {
-        "relative_l2": diff_norm / max(ref_norm, 1e-24),
-        "cosine": cosine,
-        "max_abs": (right - left).abs().max().item() if left.numel() else 0.0,
-    }
-
-
-def _format_tensor_pair(reference, actual):
-    metrics = _tensor_pair_metrics(reference, actual)
-    return f"{metrics['relative_l2']:.3e}/{metrics['cosine']:.6f}"
-
-
-def _report_repeatability(
-    label,
-    loss_first,
-    logprobs_first,
-    grads_first,
-    loss_second,
-    logprobs_second,
-    grads_second,
-):
-    loss_abs = abs((loss_second - loss_first).item())
-    loss_rel = loss_abs / max(abs(loss_first.item()), 1e-24)
-    print(
-        f"{label}/loss abs_diff={loss_abs:.9e} relative_diff={loss_rel:.9e}",
-        flush=True,
-    )
-    for segment_id in (0, 1, 2):
-        metrics = _tensor_pair_metrics(
-            logprobs_first[segment_id], logprobs_second[segment_id]
-        )
-        print(
-            f"{label}/logprob/seg={segment_id} "
-            f"relative_l2={metrics['relative_l2']:.9e} "
-            f"cosine={metrics['cosine']:.9f} max_abs={metrics['max_abs']:.9e}",
-            flush=True,
-        )
-    diagnostic = gradient_map_diagnostics(grads_first, grads_second)
-    metrics = diagnostic.aggregate
-    print(
-        f"{label}/parameters ref_norm={metrics.reference_norm:.9e} "
-        f"actual_norm={metrics.actual_norm:.9e} norm_ratio={metrics.norm_ratio:.9f} "
-        f"absolute_l2={metrics.absolute_l2:.9e} relative_l2={metrics.relative_l2:.9e} "
-        f"cosine={metrics.cosine:.9f} "
-        f"worst={diagnostic.worst_name}:{diagnostic.worst.relative_l2:.9e}",
-        flush=True,
-    )
-    for layer_index in range(4):
-        prefix = f"decoder.layers.{layer_index}."
-        first = {name: grad for name, grad in grads_first.items() if name.startswith(prefix)}
-        second = {name: grad for name, grad in grads_second.items() if name.startswith(prefix)}
-        layer = gradient_map_diagnostics(first, second).aggregate
-        print(
-            f"{label}/parameters/layer={layer_index + 1} "
-            f"relative_l2={layer.relative_l2:.9e} cosine={layer.cosine:.9f} "
-            f"norm_ratio={layer.norm_ratio:.9f}",
-            flush=True,
-        )
-
-
-def _report_gdn_layerwise_trace(native_trace, connected_trace, prefix_length):
-    """Compare Native Full and Connected Split layer-boundary forward/backward tensors."""
-    print("===== PURE GDN LAYERWISE FORWARD / BACKWARD: NATIVE vs CONNECTED =====", flush=True)
-    for layer_index in range(4):
-        native_first = native_trace.records[(f"native_run1_leaf1", layer_index)]
-        native_second = native_trace.records[(f"native_run1_leaf2", layer_index)]
-        connected_root = connected_trace.records[(f"connected_run1_root", layer_index)]
-        connected_leaf1 = connected_trace.records[(f"connected_run1_leaf1", layer_index)]
-        connected_leaf2 = connected_trace.records[(f"connected_run1_leaf2", layer_index)]
-        fields = []
-        for tensor_name in ("input", "output"):
-            # Prefix forward: the two Native materialized paths must each match
-            # the one connected Prefix forward.
-            p_first = _format_tensor_pair(
-                native_first[tensor_name][:prefix_length], connected_root[tensor_name]
-            )
-            p_second = _format_tensor_pair(
-                native_second[tensor_name][:prefix_length], connected_root[tensor_name]
-            )
-            # Prefix backward: Native's two independent branch VJPs add together.
-            grad_first = native_first[tensor_name].grad
-            grad_second = native_second[tensor_name].grad
-            connected_grad = connected_root[tensor_name].grad
-            if grad_first is None or grad_second is None or connected_grad is None:
-                raise RuntimeError(f"missing Prefix layer {tensor_name} gradient at layer {layer_index + 1}")
-            p_backward = _format_tensor_pair(
-                grad_first[:prefix_length] + grad_second[:prefix_length],
-                connected_grad,
-            )
-            fields.extend((
-                f"P_{tensor_name}_fwd=({p_first},{p_second})",
-                f"P_d{tensor_name}={p_backward}",
-            ))
-        for leaf_id, native_record, connected_record in (
-            (1, native_first, connected_leaf1),
-            (2, native_second, connected_leaf2),
-        ):
-            suffix_slice = slice(prefix_length, None)
-            for tensor_name in ("input", "output"):
-                forward = _format_tensor_pair(
-                    native_record[tensor_name][suffix_slice],
-                    connected_record[tensor_name],
-                )
-                native_grad = native_record[tensor_name].grad
-                connected_grad = connected_record[tensor_name].grad
-                if native_grad is None or connected_grad is None:
-                    raise RuntimeError(
-                        f"missing Suffix {leaf_id} layer {tensor_name} gradient at layer {layer_index + 1}"
-                    )
-                backward = _format_tensor_pair(
-                    native_grad[suffix_slice], connected_grad
-                )
-                fields.append(
-                    f"S{leaf_id}_{tensor_name}_fwd={forward},d{tensor_name}={backward}"
-                )
-        print(f"layer={layer_index + 1} " + " ".join(fields), flush=True)
-
-
 def _boundary_tensors(gdn, kv):
     result = {}
     for layer, state in gdn.items():
@@ -349,14 +155,7 @@ def _make_executor(model, plan: _HybridPlan, executor_cls=None):
     )
 
 
-def _native_reference(
-    model,
-    plan: _HybridPlan,
-    device,
-    *,
-    layer_trace: _LayerTrace | None = None,
-    trace_run: str = "native_run1",
-):
+def _native_reference(model, plan: _HybridPlan, device):
     model.zero_grad(set_to_none=True)
     prefix_length = plan.segment_plan.get(0).length
     losses = []
@@ -366,12 +165,7 @@ def _native_reference(
         suffix = plan.segment_plan.get(leaf_id).token_ids
         tokens = torch.cat((prefix, suffix)).to(device)
         positions = torch.arange(tokens.numel(), device=device).unsqueeze(0)
-        trace_scope = (
-            layer_trace.capture(f"{trace_run}_leaf{leaf_id}")
-            if layer_trace is not None else nullcontext()
-        )
-        with trace_scope:
-            logits = model(tokens.unsqueeze(0), positions, attention_mask=None)
+        logits = model(tokens.unsqueeze(0), positions, attention_mask=None)
         assert logits.shape == (1, tokens.numel(), VOCAB_SIZE)
         loss = F.cross_entropy(
             logits[0, :-1].float(), tokens[1:], reduction="sum"
@@ -498,8 +292,6 @@ def _connected_forward_segment(
     *,
     past_key_values,
     initial_gdn_states,
-    layer_trace: _LayerTrace | None = None,
-    trace_tag: str | None = None,
 ):
     """Run one differentiable segment with TPR Stateful wrappers but no DFS executor.
 
@@ -542,11 +334,7 @@ def _connected_forward_segment(
     else:
         context = TPRAttentionContext(**context_kwargs)
 
-    trace_scope = (
-        layer_trace.capture(trace_tag)
-        if layer_trace is not None and trace_tag is not None else nullcontext()
-    )
-    with trace_scope, torch.set_grad_enabled(True), use_tpr_attention_context(context):
+    with torch.set_grad_enabled(True), use_tpr_attention_context(context):
         logits = model(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
     if not isinstance(logits, torch.Tensor) or logits.ndim != 3:
         raise AssertionError(f"expected logits [batch, sequence, vocab], got {type(logits).__name__}")
@@ -555,13 +343,7 @@ def _connected_forward_segment(
     return context, logits
 
 
-def _connected_split_reference_direct(
-    model,
-    plan: _HybridPlan,
-    *,
-    layer_trace: _LayerTrace | None = None,
-    trace_run: str = "connected_run1",
-):
+def _connected_split_reference_direct(model, plan: _HybridPlan):
     """Materialized-parent/connected-child reference without SegmentExecutor."""
     model.zero_grad(set_to_none=True)
     loss_fn = _loss_callback(plan)
@@ -571,8 +353,6 @@ def _connected_split_reference_direct(
         root,
         past_key_values={},
         initial_gdn_states={},
-        layer_trace=layer_trace,
-        trace_tag=f"{trace_run}_root",
     )
     loss, _ = loss_fn(root, root_logits)
     logprobs = {0: _term_logprobs(root_logits, root, plan).detach().cpu()}
@@ -589,8 +369,6 @@ def _connected_split_reference_direct(
             segment,
             past_key_values=kv_states,
             initial_gdn_states=gdn_states,
-            layer_trace=layer_trace,
-            trace_tag=f"{trace_run}_leaf{leaf_id}",
         )
         logprobs[leaf_id] = _term_logprobs(leaf_logits, segment, plan).detach().cpu()
         leaf_loss, _ = loss_fn(segment, leaf_logits)
@@ -866,72 +644,12 @@ def test_four_layer_native_vs_connected_attention_patterns(
     assert len(expected_fa) == len(connected_fa)
 
     plan = _plan(64)
-    native_trace = _LayerTrace(native_model) if case_name == "pure_gdn" else None
-    connected_trace = _LayerTrace(connected_model) if case_name == "pure_gdn" else None
-    try:
-        with _no_cp_probe(monkeypatch):
-            native_run1 = _native_reference(
-                native_model,
-                plan,
-                runtime.device,
-                layer_trace=native_trace,
-                trace_run="native_run1",
-            )
-            native_run2 = _native_reference(
-                native_model,
-                plan,
-                runtime.device,
-                layer_trace=native_trace,
-                trace_run="native_run2",
-            )
-            connected_run1 = _connected_split_reference_direct(
-                connected_model,
-                plan,
-                layer_trace=connected_trace,
-                trace_run="connected_run1",
-            )
-            connected_run2 = _connected_split_reference_direct(
-                connected_model,
-                plan,
-                layer_trace=connected_trace,
-                trace_run="connected_run2",
-            )
-    finally:
-        if native_trace is not None:
-            native_trace.close()
-        if connected_trace is not None:
-            connected_trace.close()
-
-    native_loss, native_logprobs, native_grads = native_run1
-    native_loss_2, native_logprobs_2, native_grads_2 = native_run2
-    connected_grads, connected_loss, connected_logprobs = connected_run1
-    connected_grads_2, connected_loss_2, connected_logprobs_2 = connected_run2
-
-    print("===== SELF REPEATABILITY: BASE / NATIVE FULL RUN1 vs RUN2 =====", flush=True)
-    _report_repeatability(
-        "Base / Native Full self-repeat",
-        native_loss,
-        native_logprobs,
-        native_grads,
-        native_loss_2,
-        native_logprobs_2,
-        native_grads_2,
-    )
-    print("===== SELF REPEATABILITY: CONNECTED RUN1 vs RUN2 =====", flush=True)
-    _report_repeatability(
-        "Connected self-repeat",
-        connected_loss,
-        connected_logprobs,
-        connected_grads,
-        connected_loss_2,
-        connected_logprobs_2,
-        connected_grads_2,
-    )
-    if case_name == "pure_gdn":
-        _report_gdn_layerwise_trace(
-            native_trace,
-            connected_trace,
-            prefix_length=plan.segment_plan.get(0).length,
+    with _no_cp_probe(monkeypatch):
+        native_loss, native_logprobs, native_grads = _native_reference(
+            native_model, plan, runtime.device
+        )
+        connected_grads, connected_loss, connected_logprobs = (
+            _connected_split_reference_direct(connected_model, plan)
         )
 
     failures = []
