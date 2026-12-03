@@ -112,7 +112,11 @@ class _LayerTrace:
         self.active_tag = None
         self.handles = []
         for index, layer in enumerate(model.decoder.layers):
-            self.handles.append(layer.register_forward_hook(self._make_hook(index)))
+            # Megatron may invoke TransformerLayer with hidden_states as a
+            # keyword argument. with_kwargs=True is required to observe it.
+            self.handles.append(
+                layer.register_forward_hook(self._make_hook(index), with_kwargs=True)
+            )
 
     @staticmethod
     def _first_tensor(value, *, where):
@@ -125,12 +129,19 @@ class _LayerTrace:
         raise TypeError(f"{where} did not contain a Tensor: {type(value).__name__}")
 
     def _make_hook(self, layer_index):
-        def hook(module, inputs, output):
+        def hook(module, inputs, kwargs, output):
             if self.active_tag is None:
                 return
-            if not inputs:
-                raise RuntimeError(f"layer {layer_index + 1} has no positional input")
-            layer_input = self._first_tensor(inputs[0], where="TransformerLayer input")
+            if inputs:
+                input_value = inputs[0]
+            elif "hidden_states" in kwargs:
+                input_value = kwargs["hidden_states"]
+            else:
+                raise RuntimeError(
+                    f"layer {layer_index + 1} input not found: "
+                    f"positional_args={len(inputs)}, keyword_args={tuple(kwargs)}"
+                )
+            layer_input = self._first_tensor(input_value, where="TransformerLayer input")
             layer_output = self._first_tensor(output, where="TransformerLayer output")
             if torch.is_grad_enabled():
                 if layer_input.requires_grad:
