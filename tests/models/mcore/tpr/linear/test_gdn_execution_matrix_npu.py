@@ -33,7 +33,6 @@ apply a universal numerical pass threshold.
 Run from the verl repository root after installing the A2 fla_npu wheel::
 
     export TPR_ENABLE_GDN=1
-    export TPR_REQUIRE_FLA_NPU=1
     torchrun --master_addr=127.0.0.1 --master_port=29576 --nproc_per_node=1 \\
       -m pytest -s -v tests/models/mcore/tpr/linear/test_gdn_execution_matrix_npu.py
 """
@@ -102,11 +101,6 @@ def _assert_fla_npu_native_route() -> None:
     print(f"HAVE_FLA={getattr(native_gdn, 'HAVE_FLA', None)}", flush=True)
     print(f"Native CausalConv={conv_source}", flush=True)
     print(f"Native GDR={gdr_source}", flush=True)
-    print(
-        f"deterministic_mode is controlled by the test config (expected False)",
-        flush=True,
-    )
-
     if not getattr(native_gdn, "HAVE_FLA", False):
         raise RuntimeError("MindSpeed did not import the installed FLA package")
     if "npu_causal_conv1d.py" not in conv_source:
@@ -848,6 +842,8 @@ def test_four_layer_three_structures_three_execution_paths(runtime):
             attention_pattern=pattern,
         )
         model.train()
+        if model.config.deterministic_mode:
+            raise AssertionError("fla_npu Native GDR route requires deterministic_mode=False")
         if model.config.attention_dropout != 0 or model.config.hidden_dropout != 0:
             raise AssertionError("four-layer execution matrix requires dropout=0")
         assert_attention_pattern(model, pattern)
@@ -912,6 +908,8 @@ def test_24_layer_hybrid_18gdn_6fa_stateful_full_vs_split(runtime):
         attention_pattern=None,
     )
     model.train()
+    if model.config.deterministic_mode:
+        raise AssertionError("fla_npu Native GDR route requires deterministic_mode=False")
     if model.config.attention_dropout != 0 or model.config.hidden_dropout != 0:
         raise AssertionError("24-layer execution matrix requires dropout=0")
     gdn_layers, fa_layers = assert_hybrid_architecture(model)
