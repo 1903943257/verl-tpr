@@ -95,13 +95,46 @@ def _assert_fla_npu_native_route() -> None:
 
     import mindspeed.core.ssm.gated_delta_net as native_gdn
 
+    import importlib.metadata
+    import torch
+    import torch_npu  # noqa: F401
+
     conv_source = _source_file(native_gdn.causal_conv1d)
     gdr_source = _source_file(native_gdn.chunk_gated_delta_rule)
+    try:
+        torch_npu_version = importlib.metadata.version("torch-npu")
+    except importlib.metadata.PackageNotFoundError:
+        torch_npu_version = "unknown"
+    required_ops = (
+        "npu_causal_conv1d",
+        "npu_recompute_w_u_fwd",
+        "npu_chunk_gated_delta_rule_fwd_h",
+        "npu_chunk_fwd_o",
+        "npu_chunk_bwd_dv_local",
+        "npu_chunk_gated_delta_rule_bwd_dhu",
+        "npu_chunk_bwd_dqkwg",
+        "npu_prepare_wy_repr_bwd_da",
+        "npu_prepare_wy_repr_bwd_full",
+    )
+    missing_ops = []
+    for op_name in required_ops:
+        try:
+            getattr(torch.ops.npu, op_name)
+        except AttributeError:
+            missing_ops.append(op_name)
     print("\n===== NATIVE MINDSPEED GDN BACKEND ROUTE =====", flush=True)
     print(f"fla_npu={getattr(fla_npu, '__file__', 'unknown')}", flush=True)
     print(f"HAVE_FLA={getattr(native_gdn, 'HAVE_FLA', None)}", flush=True)
+    print(f"torch={torch.__version__} torch_npu={torch_npu_version}", flush=True)
     print(f"Native CausalConv={conv_source}", flush=True)
     print(f"Native GDR={gdr_source}", flush=True)
+    print(f"Native dispatcher ops={len(required_ops) - len(missing_ops)}/{len(required_ops)}", flush=True)
+    if missing_ops:
+        raise RuntimeError(
+            "Native MindSpeed GDN requires torch.ops.npu operators that are not "
+            f"registered: {missing_ops}. Check torch_npu against the FLA-NPU "
+            "GDN-fix minimum and the installed CANN version before running."
+        )
     if not getattr(native_gdn, "HAVE_FLA", False):
         raise RuntimeError("MindSpeed did not import the installed FLA package")
     if "npu_causal_conv1d.py" not in conv_source:
