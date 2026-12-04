@@ -138,6 +138,14 @@ def _print_gradient_pair(label, reference, actual):
     )
 
 
+def _seed_model_parallel(seed: int):
+    """Reset both the default generator and Megatron model-parallel RNG tracker."""
+    torch.manual_seed(seed)
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+    model_parallel_cuda_manual_seed(seed)
+
+
 def _make_standalone_gdn(runtime):
     from megatron.core.models.backends import LocalSpecProvider
     from megatron.core.ssm.gated_delta_net import GatedDeltaNetSubmodules
@@ -209,7 +217,7 @@ def _run_standalone_gdn_path(module, base_input, mode, split_at):
     if mode == "stateful_split":
         prefix = base_input[:split_at].detach().clone().requires_grad_(True)
         suffix = base_input[split_at:].detach().clone().requires_grad_(True)
-        _, prefix_state = _stateful_gdn_call(
+        prefix_output, prefix_state = _stateful_gdn_call(
             module, prefix, prefix_length=0
         )
         suffix_output, final_state = _stateful_gdn_call(
@@ -217,20 +225,6 @@ def _run_standalone_gdn_path(module, base_input, mode, split_at):
             suffix,
             prefix_length=split_at,
             initial_state=prefix_state,
-        )
-        # Recompute Prefix with the same stateful path so the returned output
-        # and its graph are the connected Prefix -> Suffix execution.
-        prefix_output, connected_prefix_state = _stateful_gdn_call(
-            module, prefix, prefix_length=0
-        )
-        # Use the state produced by the connected Prefix graph for Suffix.
-        # The first Prefix call above is intentionally discarded; rerun Suffix
-        # from the connected state to keep the complete split graph connected.
-        suffix_output, final_state = _stateful_gdn_call(
-            module,
-            suffix,
-            prefix_length=split_at,
-            initial_state=connected_prefix_state,
         )
         return torch.cat((prefix_output, suffix_output), dim=0), [prefix, suffix], final_state
 
@@ -635,6 +629,44 @@ def _block_parameter_group(parameter_map, group):
     }
 
 
+def _run_model_segment(model, segment, *, trace, trace_tag, initial_gdn_states):
+    from verl.experimental.tpr.gdn.context import (
+        GDNTPRAttentionContext,
+        use_tpr_attention_context,
+    )
+    from verl.workers.engine.megatron.tpr.executor import build_suffix_rotary_pos_emb
+
+    device = next(model.parameters()).device
+    input_ids = segment.token_ids.to(device=device).unsqueeze(0)
+    position_ids = (
+        torch.arange(segment.length, device=device, dtype=torch.long)
+        .add(segment.position_start)
+        .unsqueeze(0)
+    )
+    context = GDNTPRAttentionContext(
+        prefix_length=segment.prefix_length,
+        suffix_length=segment.length,
+        batch_size=1,
+        past_key_values={},
+        suffix_rotary_pos_emb=build_suffix_rotary_pos_emb(
+            model.rotary_pos_emb,
+            prefix_length=segment.position_start,
+            suffix_length=segment.length,
+        ),
+        compact_new_kv=False,
+        initial_gdn_states=initial_gdn_states,
+        capture_gdn_final_state=True,
+    )
+    with trace.capture(trace_tag), use_tpr_attention_context(context):
+        logits = model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=None,
+        )
+    context.assert_new_gdn_layers((1,))
+    return context, logits
+
+
 def _run_block_path(model, tokens, mode, trace):
     from verl.workers.engine.megatron.tpr.tree import SegmentSpec
 
@@ -659,33 +691,30 @@ def _run_block_path(model, tokens, mode, trace):
 
     if mode == "stateful_full":
         full_segment = SegmentSpec(2, None, full_tokens, 0, 0)
-        context, logits = _connected_forward_segment(
+        context, logits = _run_model_segment(
             model,
             full_segment,
-            past_key_values={},
             initial_gdn_states={},
-            layer_trace=trace,
+            trace=trace,
             trace_tag="stateful_full",
         )
         context.assert_new_gdn_layers((1,))
         return logits, ["stateful_full"], context.new_gdn_states[1]
 
     if mode == "stateful_split":
-        prefix_context, prefix_logits = _connected_forward_segment(
+        prefix_context, prefix_logits = _run_model_segment(
             model,
             prefix_segment,
-            past_key_values={},
             initial_gdn_states={},
-            layer_trace=trace,
+            trace=trace,
             trace_tag="split_prefix",
         )
         prefix_context.assert_new_gdn_layers((1,))
-        suffix_context, suffix_logits = _connected_forward_segment(
+        suffix_context, suffix_logits = _run_model_segment(
             model,
             suffix_segment,
-            past_key_values={},
             initial_gdn_states=dict(prefix_context.new_gdn_states),
-            layer_trace=trace,
+            trace=trace,
             trace_tag="split_suffix",
         )
         suffix_context.assert_new_gdn_layers((1,))
@@ -730,10 +759,6 @@ def _evaluate_block_path(
 
 def test_single_gdn_ffn_residual_three_execution_paths(runtime):
     """Compare Native Full, Stateful Full and Stateful Split for one full block."""
-    from verl.workers.engine.megatron.tpr.tree import VOCAB_SIZE as TREE_VOCAB_SIZE
-
-    from .test_qwen35_hybrid_push_branch_pop_npu import _seed_model_parallel
-
     _seed_model_parallel(357001)
     model = make_qwen35_model(
         runtime,
@@ -749,10 +774,10 @@ def test_single_gdn_ffn_residual_three_execution_paths(runtime):
 
     prefix_tokens = (
         torch.arange(64, dtype=torch.long) * 17 + 23
-    ) % min(VOCAB_SIZE, TREE_VOCAB_SIZE)
+    ) % VOCAB_SIZE
     suffix_tokens = (
         torch.arange(64, dtype=torch.long) * 19 + 101
-    ) % min(VOCAB_SIZE, TREE_VOCAB_SIZE)
+    ) % VOCAB_SIZE
     tokens = torch.cat((prefix_tokens, suffix_tokens))
     results = {}
     native_dy = None
