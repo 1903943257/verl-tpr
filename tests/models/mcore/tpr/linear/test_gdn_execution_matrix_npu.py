@@ -73,6 +73,7 @@ def _seed_model_parallel(seed: int) -> None:
 
 def _source_file(function) -> str:
     try:
+        function = inspect.unwrap(function)
         return inspect.getsourcefile(function) or inspect.getfile(function)
     except (TypeError, OSError):
         return repr(function)
@@ -842,7 +843,7 @@ def test_four_layer_three_structures_three_execution_paths(runtime):
             attention_pattern=pattern,
         )
         model.train()
-        if model.config.deterministic_mode:
+        if getattr(model.config, "deterministic_mode", False):
             raise AssertionError("fla_npu Native GDR route requires deterministic_mode=False")
         if model.config.attention_dropout != 0 or model.config.hidden_dropout != 0:
             raise AssertionError("four-layer execution matrix requires dropout=0")
@@ -908,7 +909,7 @@ def test_24_layer_hybrid_18gdn_6fa_stateful_full_vs_split(runtime):
         attention_pattern=None,
     )
     model.train()
-    if model.config.deterministic_mode:
+    if getattr(model.config, "deterministic_mode", False):
         raise AssertionError("fla_npu Native GDR route requires deterministic_mode=False")
     if model.config.attention_dropout != 0 or model.config.hidden_dropout != 0:
         raise AssertionError("24-layer execution matrix requires dropout=0")
