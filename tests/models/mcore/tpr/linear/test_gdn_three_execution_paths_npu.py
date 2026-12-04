@@ -121,7 +121,11 @@ def _gradient_map_metrics(reference, actual):
             worst_name = name
     ref_norm = ref_sq ** 0.5
     actual_norm = actual_sq ** 0.5
-    cosine = dot / max(ref_norm * actual_norm, 1e-30)
+    cosine = (
+        1.0
+        if ref_norm == 0.0 and actual_norm == 0.0
+        else dot / max(ref_norm * actual_norm, 1e-30)
+    )
     return {
         "relative_l2": diff_sq ** 0.5 / max(ref_norm, 1e-30),
         "cosine": max(-1.0, min(1.0, cosine)),
@@ -356,6 +360,12 @@ def test_single_pure_gdn_three_execution_paths(runtime):
             f"{mode}/loss={result['loss'].item():.9f}",
             flush=True,
         )
+        if result["natural_unused"] or result["fixed_unused"]:
+            print(
+                f"{mode}/unused_parameters natural={result['natural_unused']} "
+                f"fixed_dY={result['fixed_unused']}",
+                flush=True,
+            )
         del output, input_leaves, final_state
         if hasattr(torch.npu, "empty_cache"):
             torch.npu.empty_cache()
@@ -827,6 +837,12 @@ def test_single_gdn_ffn_residual_three_execution_paths(runtime):
                 f"{mode}/loss={result['loss'].item():.9f}",
                 flush=True,
             )
+            if result["natural_unused"] or result["fixed_unused"]:
+                print(
+                    f"{mode}/unused_parameters natural={result['natural_unused']} "
+                    f"fixed_dY={result['fixed_unused']}",
+                    flush=True,
+                )
             trace.drop(tags)
             del logits, final_state
             if hasattr(torch.npu, "empty_cache"):
