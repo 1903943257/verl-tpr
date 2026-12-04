@@ -313,7 +313,7 @@ def _state_snapshot(state):
 
 def test_single_pure_gdn_three_execution_paths(runtime):
     """Native Full vs Stateful Full vs Stateful Split for a standalone GDN."""
-    torch.manual_seed(356001)
+    _seed_model_parallel(356001)
     module = _make_standalone_gdn(runtime)
     generator = torch.Generator(device="cpu")
     generator.manual_seed(356002)
@@ -684,13 +684,15 @@ def _run_block_path(model, tokens, mode, trace):
             )
         return logits, ["native_full"], None
 
-    prefix_tokens = full_tokens[:64]
-    suffix_tokens = full_tokens[64:]
+    # SegmentSpec stores the original CPU token IDs; the segment runner
+    # moves them to the active NPU before model execution.
+    prefix_tokens = tokens[:64]
+    suffix_tokens = tokens[64:]
     prefix_segment = SegmentSpec(0, None, prefix_tokens, 0, 0)
     suffix_segment = SegmentSpec(1, 0, suffix_tokens, 64, 64)
 
     if mode == "stateful_full":
-        full_segment = SegmentSpec(2, None, full_tokens, 0, 0)
+        full_segment = SegmentSpec(2, None, tokens, 0, 0)
         context, logits = _run_model_segment(
             model,
             full_segment,
