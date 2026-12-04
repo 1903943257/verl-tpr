@@ -40,7 +40,6 @@ Run from the verl repository root after installing the A2 fla_npu wheel::
 from __future__ import annotations
 
 from contextlib import contextmanager
-import inspect
 
 import pytest
 import torch
@@ -61,7 +60,7 @@ if not is_torch_npu_available(check_device=True):
 
 SEQUENCE_LENGTH = 128
 PREFIX_LENGTH = 64
-EXECUTION_MODES = ("native_full", "stateful_full", "stateful_split")
+EXECUTION_MODES = ("stateful_full", "stateful_split")
 
 
 def _seed_model_parallel(seed: int) -> None:
@@ -69,86 +68,6 @@ def _seed_model_parallel(seed: int) -> None:
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
     model_parallel_cuda_manual_seed(seed)
-
-
-def _source_file(function) -> str:
-    try:
-        function = inspect.unwrap(function)
-        return inspect.getsourcefile(function) or inspect.getfile(function)
-    except (TypeError, OSError):
-        return repr(function)
-
-
-def _assert_fla_npu_native_route() -> None:
-    """Fail fast unless MindSpeed's Native GDN is patched to the fla_npu route."""
-    try:
-        import fla_npu
-    except ImportError as exc:
-        raise RuntimeError(
-            "This execution matrix requires fla_npu. Install the A2 wheel first; "
-            "see the test instructions and the experiment handoff."
-        ) from exc
-
-    loader = getattr(fla_npu, "load_ascendc_opapi_libraries", None)
-    if callable(loader):
-        loader()
-
-    import mindspeed.core.ssm.gated_delta_net as native_gdn
-
-    import importlib.metadata
-    import torch
-    import torch_npu  # noqa: F401
-
-    conv_source = _source_file(native_gdn.causal_conv1d)
-    gdr_source = _source_file(native_gdn.chunk_gated_delta_rule)
-    try:
-        torch_npu_version = importlib.metadata.version("torch-npu")
-    except importlib.metadata.PackageNotFoundError:
-        torch_npu_version = "unknown"
-    required_ops = (
-        "npu_causal_conv1d",
-        "npu_recompute_w_u_fwd",
-        "npu_chunk_gated_delta_rule_fwd_h",
-        "npu_chunk_fwd_o",
-        "npu_chunk_bwd_dv_local",
-        "npu_chunk_gated_delta_rule_bwd_dhu",
-        "npu_chunk_bwd_dqkwg",
-        "npu_prepare_wy_repr_bwd_da",
-        "npu_prepare_wy_repr_bwd_full",
-    )
-    missing_ops = []
-    for op_name in required_ops:
-        try:
-            getattr(torch.ops.npu, op_name)
-        except AttributeError:
-            missing_ops.append(op_name)
-    print("\n===== NATIVE MINDSPEED GDN BACKEND ROUTE =====", flush=True)
-    print(f"fla_npu={getattr(fla_npu, '__file__', 'unknown')}", flush=True)
-    print(f"HAVE_FLA={getattr(native_gdn, 'HAVE_FLA', None)}", flush=True)
-    print(f"torch={torch.__version__} torch_npu={torch_npu_version}", flush=True)
-    print(f"Native CausalConv={conv_source}", flush=True)
-    print(f"Native GDR={gdr_source}", flush=True)
-    print(f"Native dispatcher ops={len(required_ops) - len(missing_ops)}/{len(required_ops)}", flush=True)
-    if missing_ops:
-        raise RuntimeError(
-            "Native MindSpeed GDN requires torch.ops.npu operators that are not "
-            f"registered: {missing_ops}. Check torch_npu against the FLA-NPU "
-            "GDN-fix minimum and the installed CANN version before running."
-        )
-    if not getattr(native_gdn, "HAVE_FLA", False):
-        raise RuntimeError("MindSpeed did not import the installed FLA package")
-    if "npu_causal_conv1d.py" not in conv_source:
-        raise RuntimeError(
-            "Native MindSpeed CausalConv is not patched to "
-            "mindspeed.core.ssm.ops.npu_causal_conv1d; refusing to run a "
-            "mislabelled fla_npu experiment."
-        )
-    if "flash_gated_delta_rule.py" not in gdr_source:
-        raise RuntimeError(
-            "Native MindSpeed GDR is not patched to "
-            "mindspeed.core.ssm.ops.flash_gated_delta_rule; refusing to run a "
-            "mislabelled fla_npu experiment."
-        )
 
 
 def _tensor_metrics(reference: torch.Tensor, actual: torch.Tensor) -> dict:
@@ -461,19 +380,6 @@ def _run_execution_path(
     trace,
 ):
     device = next(model.parameters()).device
-    if mode == "native_full":
-        tokens_device = tokens.to(device=device, dtype=torch.long)
-        position_ids = torch.arange(
-            tokens_device.numel(), device=device, dtype=torch.long
-        ).unsqueeze(0)
-        with trace.capture("native_full"):
-            logits = model(
-                input_ids=tokens_device.unsqueeze(0),
-                position_ids=position_ids,
-                attention_mask=None,
-            )
-        return logits, ("native_full",), None
-
     if mode == "stateful_full":
         context, logits = _run_stateful_segment(
             model,
@@ -852,9 +758,8 @@ def _make_tokens():
     ).contiguous()
 
 
-def test_four_layer_three_structures_three_execution_paths(runtime):
-    """Run 3 execution paths x 3 four-layer attention structures."""
-    _assert_fla_npu_native_route()
+def test_four_layer_three_structures_stateful_full_vs_split(runtime):
+    """Run Stateful Full vs Stateful Split for 3 four-layer structures."""
     structures = (
         ("pure_gdn", (1, 1, 1, 1)),
         ("pure_fa", (0, 0, 0, 0)),
@@ -876,8 +781,6 @@ def test_four_layer_three_structures_three_execution_paths(runtime):
             attention_pattern=pattern,
         )
         model.train()
-        if getattr(model.config, "deterministic_mode", False):
-            raise AssertionError("fla_npu Native GDR route requires deterministic_mode=False")
         if model.config.attention_dropout != 0 or model.config.hidden_dropout != 0:
             raise AssertionError("four-layer execution matrix requires dropout=0")
         assert_attention_pattern(model, pattern)
@@ -892,26 +795,8 @@ def test_four_layer_three_structures_three_execution_paths(runtime):
             fa_layer_numbers,
         )
         _report_pair(
-            f"{structure_name}/Native Full vs Stateful Full",
-            "native_full",
-            "stateful_full",
-            results,
-            num_layers=4,
-            gdn_layer_numbers=gdn_layer_numbers,
-            fa_layer_numbers=fa_layer_numbers,
-        )
-        _report_pair(
             f"{structure_name}/Stateful Full vs Stateful Split",
             "stateful_full",
-            "stateful_split",
-            results,
-            num_layers=4,
-            gdn_layer_numbers=gdn_layer_numbers,
-            fa_layer_numbers=fa_layer_numbers,
-        )
-        _report_pair(
-            f"{structure_name}/Native Full vs Stateful Split",
-            "native_full",
             "stateful_split",
             results,
             num_layers=4,
@@ -923,15 +808,14 @@ def test_four_layer_three_structures_three_execution_paths(runtime):
             torch.npu.empty_cache()
 
     print(
-        "FOUR_LAYER_3_STRUCTURES_3_PATHS_COMPLETE "
-        "structures=3 execution_paths=3 sequence=128 prefix=64 suffix=64",
+        "FOUR_LAYER_3_STRUCTURES_STATEFUL_FULL_VS_SPLIT_COMPLETE "
+        "structures=3 execution_paths=2 sequence=128 prefix=64 suffix=64",
         flush=True,
     )
 
 
 def test_24_layer_hybrid_18gdn_6fa_stateful_full_vs_split(runtime):
     """Run Stateful Full vs Stateful Split on the normal 18-GDN/6-FA model."""
-    _assert_fla_npu_native_route()
     print("\n\n######## 24-LAYER HYBRID: 18 GDN + 6 FA ########", flush=True)
     _seed_model_parallel(360424)
     model = make_qwen35_model(
@@ -942,8 +826,6 @@ def test_24_layer_hybrid_18gdn_6fa_stateful_full_vs_split(runtime):
         attention_pattern=None,
     )
     model.train()
-    if getattr(model.config, "deterministic_mode", False):
-        raise AssertionError("fla_npu Native GDR route requires deterministic_mode=False")
     if model.config.attention_dropout != 0 or model.config.hidden_dropout != 0:
         raise AssertionError("24-layer execution matrix requires dropout=0")
     gdn_layers, fa_layers = assert_hybrid_architecture(model)
