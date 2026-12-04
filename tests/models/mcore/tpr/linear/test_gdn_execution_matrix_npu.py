@@ -12,28 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GDN TPR execution matrix on Ascend.
+"""Stateful Full vs Stateful Split GDN/FA execution matrix on Ascend.
 
 Four-layer matrix:
-  * pure GDN: Native Full / Stateful Full / Stateful Split
-  * pure FA:  Native Full / Stateful Full / Stateful Split
-  * Hybrid 3 GDN + 1 FA: Native Full / Stateful Full / Stateful Split
+  * pure GDN: Stateful Full / Stateful Split
+  * pure FA: Stateful Full / Stateful Split
+  * Hybrid 3 GDN + 1 FA: Stateful Full / Stateful Split
 
 Twenty-four-layer matrix:
   * Qwen3.5 Hybrid 18 GDN + 6 FA: Stateful Full / Stateful Split
 
-The same TPR-wrapped model instance is reused across execution modes. With no
-TPR context, its wrappers delegate to native MindSpeed/Megatron forward paths.
-With a TPR context, GDN uses stateful MindSpeed-Ops and FA uses external KV.
+The same TPR-wrapped model instance and weights are reused across execution
+modes. Both paths use the TPR context: GDN uses stateful MindSpeed-Ops and FA
+uses external KV. Native MindSpeed and FLA-NPU routing are not involved.
 
-The test requires fla_npu so the Native MindSpeed GDN route is explicit and
-audited before any numerical comparison. It reports diagnostics; it does not
-apply a universal numerical pass threshold.
+The test reports diagnostics without imposing a universal numerical threshold.
 
-Run from the verl repository root after installing the A2 fla_npu wheel::
+Run from the verl repository root::
 
     export TPR_ENABLE_GDN=1
-    torchrun --master_addr=127.0.0.1 --master_port=29576 --nproc_per_node=1 \\
+    torchrun --master_addr=127.0.0.1 --master_port=29576 --nproc_per_node=1 \
       -m pytest -s -v tests/models/mcore/tpr/linear/test_gdn_execution_matrix_npu.py
 """
 
@@ -665,7 +663,7 @@ def _report_pair(
     loss_abs = abs((actual["loss"] - reference["loss"]).item())
     loss_relative = loss_abs / max(abs(reference["loss"].item()), 1e-30)
     print(
-        f"{label}/loss native={reference['loss'].item():.9f} "
+        f"{label}/loss reference={reference['loss'].item():.9f} "
         f"actual={actual['loss'].item():.9f} "
         f"abs_diff={loss_abs:.9e} relative_diff={loss_relative:.9e}",
         flush=True,
