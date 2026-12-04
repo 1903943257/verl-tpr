@@ -21,6 +21,7 @@ Four-layer matrix:
 
 Twenty-four-layer matrix:
   * Qwen3.5 Hybrid 18 GDN + 6 FA: Stateful Full / Stateful Split
+  * Pure GDN 24 layers: Stateful Full / Stateful Split
 
 The same TPR-wrapped model instance and weights are reused across execution
 modes. Both paths use the TPR context: GDN uses stateful MindSpeed-Ops and FA
@@ -857,5 +858,56 @@ def test_24_layer_hybrid_18gdn_6fa_stateful_full_vs_split(runtime):
     print(
         "TWENTY_FOUR_LAYER_HYBRID_STATEFUL_FULL_VS_SPLIT_COMPLETE "
         "layers=24 gdn=18 fa=6 sequence=128 prefix=64 suffix=64",
+        flush=True,
+    )
+
+
+def test_24_layer_pure_gdn_stateful_full_vs_split(runtime):
+    """Run Stateful Full vs Stateful Split on a 24-layer all-GDN model."""
+    print("\\n\\n######## 24-LAYER PURE GDN: 24 GDN + 0 FA ########", flush=True)
+    _seed_model_parallel(360425)
+    pattern = (1,) * 24
+    model = make_qwen35_model(
+        runtime,
+        cp_size=1,
+        tpr=True,
+        num_layers=24,
+        attention_pattern=pattern,
+    )
+    model.train()
+    if model.config.attention_dropout != 0 or model.config.hidden_dropout != 0:
+        raise AssertionError("24-layer pure-GDN execution matrix requires dropout=0")
+
+    gdn_layers, fa_layers = assert_attention_pattern(model, pattern)
+    gdn_layer_numbers = tuple(layer.self_attention.layer_number for layer in gdn_layers)
+    fa_layer_numbers = tuple(layer.self_attention.layer_number for layer in fa_layers)
+    if len(gdn_layer_numbers) != 24 or fa_layer_numbers:
+        raise AssertionError(
+            f"expected 24 GDN + 0 FA, got {len(gdn_layer_numbers)} GDN + {len(fa_layer_numbers)} FA"
+        )
+    print(
+        f"24-layer pure-GDN pattern GDN={gdn_layer_numbers} FA={fa_layer_numbers}",
+        flush=True,
+    )
+
+    results = _run_modes(
+        model,
+        _make_tokens(),
+        ("stateful_full", "stateful_split"),
+        gdn_layer_numbers,
+        fa_layer_numbers,
+    )
+    _report_pair(
+        "24-layer Pure GDN Stateful Full vs Stateful Split",
+        "stateful_full",
+        "stateful_split",
+        results,
+        num_layers=24,
+        gdn_layer_numbers=gdn_layer_numbers,
+        fa_layer_numbers=fa_layer_numbers,
+    )
+    print(
+        "TWENTY_FOUR_LAYER_PURE_GDN_STATEFUL_FULL_VS_SPLIT_COMPLETE "
+        "layers=24 gdn=24 fa=0 sequence=128 prefix=64 suffix=64",
         flush=True,
     )
