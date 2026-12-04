@@ -862,6 +862,8 @@ class _SingleBlockTrace:
             self.records[key] = {
                 "input": input_tensor,
                 "output": output_tensor,
+                "call_args": inputs,
+                "call_kwargs": dict(kwargs),
             }
 
         return hook
@@ -1220,5 +1222,550 @@ def test_single_gdn_full_transformer_block_native_vs_connected(runtime, monkeypa
     print(
         "SINGLE_GDN_FULL_BLOCK_NATIVE_CONNECTED_PASS "
         f"grad_rel_l2={metrics.relative_l2:.8f} cosine={metrics.cosine:.9f}",
+        flush=True,
+    )
+
+
+def _invoke_from_trace(module, record, hidden_states):
+    """Replay a captured GDN/MLP call with a controlled hidden-state tensor."""
+    args = list(record["call_args"])
+    kwargs = dict(record["call_kwargs"])
+    if "hidden_states" in kwargs:
+        kwargs["hidden_states"] = hidden_states
+    elif args:
+        args[0] = hidden_states
+    else:
+        kwargs["hidden_states"] = hidden_states
+    return module(*args, **kwargs)
+
+
+def _local_parameter_grad_map(module, gradients):
+    named_parameters = [
+        (name, parameter)
+        for name, parameter in module.named_parameters()
+        if parameter.requires_grad
+    ]
+    if len(named_parameters) != len(gradients):
+        raise AssertionError(
+            f"{type(module).__name__} parameter-gradient count mismatch: "
+            f"{len(named_parameters)} parameters vs {len(gradients)} gradients"
+        )
+    result = {}
+    unused = []
+    for (name, parameter), gradient in zip(named_parameters, gradients):
+        if gradient is None:
+            result[name] = torch.zeros_like(parameter.detach().cpu())
+            unused.append(name)
+        else:
+            result[name] = gradient.detach().cpu().clone()
+    return result, unused
+
+
+def _print_local_tensor_comparison(label, reference, actual):
+    relative_l2, cosine, max_abs = _trace_pair_metrics(reference, actual)
+    print(
+        f"{label} relative_l2={relative_l2:.9e} "
+        f"cosine={cosine:.9f} max_abs={max_abs:.9e}",
+        flush=True,
+    )
+
+
+def _print_local_parameter_comparison(label, reference, actual, unused_reference, unused_actual):
+    if reference.keys() != actual.keys():
+        raise AssertionError(
+            f"{label} parameter keys differ: "
+            f"missing={reference.keys() - actual.keys()}, "
+            f"unexpected={actual.keys() - reference.keys()}"
+        )
+    diagnostic = gradient_map_diagnostics(reference, actual)
+    metrics = diagnostic.aggregate
+    print(
+        f"{label} tensors={len(reference)} "
+        f"relative_l2={metrics.relative_l2:.9e} "
+        f"cosine={metrics.cosine:.9f} "
+        f"norm_ratio={metrics.norm_ratio:.9f} "
+        f"worst={diagnostic.worst_name}:{diagnostic.worst.relative_l2:.9e}",
+        flush=True,
+    )
+    if unused_reference or unused_actual:
+        print(
+            f"{label} unused_native={unused_reference} "
+            f"unused_connected={unused_actual}",
+            flush=True,
+        )
+
+
+def test_gdn_ffn_local_same_input_same_dy_native_vs_connected(runtime, monkeypatch):
+    """Isolate local GDN/FFN Jacobians using identical inputs and upstream VJPs.
+
+    Inputs and output gradients are sampled from the Native full-block loss
+    backward. GDN compares one full-sequence call with stateful Prefix/Suffix
+    calls. FFN compares one full-sequence call with Prefix/Suffix calls. The
+    shared Prefix receives the sum of the two branch-specific upstream VJPs.
+    """
+    attention_pattern = (1,)
+    _seed_model_parallel(354001)
+    four_layer_source = make_qwen35_model(
+        runtime,
+        cp_size=1,
+        tpr=False,
+        num_layers=4,
+        attention_pattern=(1, 1, 1, 1),
+    )
+    source_state = four_layer_source.state_dict()
+    del four_layer_source
+    if hasattr(torch.npu, "empty_cache"):
+        torch.npu.empty_cache()
+
+    native_model = make_qwen35_model(
+        runtime,
+        cp_size=1,
+        tpr=False,
+        num_layers=1,
+        attention_pattern=attention_pattern,
+    )
+    one_layer_state = native_model.state_dict()
+    copy_state = {}
+    missing_shared = []
+    for name, target_value in one_layer_state.items():
+        if name not in source_state:
+            missing_shared.append(f"{name}: missing from 4-layer source")
+            continue
+        source_value = source_state[name]
+        if isinstance(target_value, torch.Tensor):
+            if not isinstance(source_value, torch.Tensor):
+                missing_shared.append(f"{name}: source is {type(source_value).__name__}")
+                continue
+            if source_value.shape != target_value.shape:
+                missing_shared.append(
+                    f"{name}: source shape={tuple(source_value.shape)} "
+                    f"target shape={tuple(target_value.shape)}"
+                )
+                continue
+            copy_state[name] = source_value.detach().cpu().clone()
+        else:
+            if isinstance(source_value, torch.Tensor) or type(source_value) is not type(target_value):
+                missing_shared.append(
+                    f"{name}: incompatible auxiliary state "
+                    f"{type(source_value).__name__} vs {type(target_value).__name__}"
+                )
+                continue
+            copy_state[name] = source_value
+    if missing_shared:
+        raise AssertionError(
+            "one-layer model has state entries that cannot be copied from the "
+            f"4-layer source model: {missing_shared}"
+        )
+    native_model.load_state_dict(copy_state, strict=True)
+    del source_state, copy_state
+    _seed_model_parallel(354002)
+    connected_model = make_qwen35_model(
+        runtime,
+        cp_size=1,
+        tpr=True,
+        num_layers=1,
+        attention_pattern=attention_pattern,
+    )
+    connected_model.load_state_dict(native_model.state_dict(), strict=True)
+
+    plan = _plan(64)
+    prefix_length = plan.segment_plan.get(0).length
+    suffix_length = plan.segment_plan.get(1).length
+    trace = _SingleBlockTrace(native_model)
+    try:
+        with _no_cp_probe(monkeypatch):
+            _native_reference(
+                native_model,
+                plan,
+                runtime.device,
+                layer_trace=trace,
+                trace_prefix="native",
+            )
+        trace.freeze_to_cpu()
+    finally:
+        trace.close()
+
+    def traced(tag, component, field):
+        value = trace.records[(tag, component)].get(field)
+        if value is None:
+            raise AssertionError(f"missing native trace value: tag={tag}, component={component}, field={field}")
+        return value
+
+    print(
+        "\n===== LOCAL GDN: SAME INPUT + SAME dY (NATIVE FULL vs STATEFUL SPLIT) =====",
+        flush=True,
+    )
+    native_gdn = native_model.decoder.layers[0].self_attention
+    connected_gdn = connected_model.decoder.layers[0].self_attention
+    native_gdn_params = [
+        (name, parameter)
+        for name, parameter in native_gdn.named_parameters()
+        if parameter.requires_grad
+    ]
+    connected_gdn_params = [
+        (name, parameter)
+        for name, parameter in connected_gdn.named_parameters()
+        if parameter.requires_grad
+    ]
+    if [name for name, _ in native_gdn_params] != [name for name, _ in connected_gdn_params]:
+        raise AssertionError("Native/TPR GDN parameter names differ")
+
+    gdn_record_1 = trace.records[("native_leaf1", "gdn")]
+    gdn_record_2 = trace.records[("native_leaf2", "gdn")]
+    gdn_input_1 = traced("native_leaf1", "gdn", "input").to(runtime.device)
+    gdn_input_2_raw = traced("native_leaf2", "gdn", "input").to(runtime.device)
+    gdn_dy_1 = traced("native_leaf1", "gdn", "output_grad").to(runtime.device)
+    gdn_dy_2 = traced("native_leaf2", "gdn", "output_grad").to(runtime.device)
+    if gdn_input_1.shape[0] != prefix_length + suffix_length:
+        raise AssertionError(f"unexpected GDN input shape: {tuple(gdn_input_1.shape)}")
+    if gdn_dy_1.shape != gdn_input_1.shape or gdn_dy_2.shape != gdn_input_1.shape:
+        raise AssertionError("GDN native dY shapes do not match full-sequence inputs")
+
+    # Make the two Native materialized branches share the exact same Prefix
+    # tensor. Their captured Prefix activations should already be identical;
+    # this explicit construction removes any residual input mismatch.
+    _print_local_tensor_comparison(
+        "GDN captured Native Prefix input/leaf1 vs leaf2",
+        gdn_input_1[:prefix_length],
+        gdn_input_2_raw[:prefix_length],
+    )
+    gdn_input_2 = torch.cat(
+        (gdn_input_1[:prefix_length], gdn_input_2_raw[prefix_length:]), dim=0
+    )
+    gdn_native_x1 = gdn_input_1.detach().clone().requires_grad_(True)
+    gdn_native_x2 = gdn_input_2.detach().clone().requires_grad_(True)
+    gdn_native_y1 = _SingleBlockTrace._first_tensor(
+        _invoke_from_trace(native_gdn, gdn_record_1, gdn_native_x1)
+    )
+    gdn_native_y2 = _SingleBlockTrace._first_tensor(
+        _invoke_from_trace(native_gdn, gdn_record_2, gdn_native_x2)
+    )
+    _print_local_tensor_comparison(
+        "GDN Native direct replay/leaf1 vs captured full-block output",
+        traced("native_leaf1", "gdn", "output"),
+        gdn_native_y1,
+    )
+    _print_local_tensor_comparison(
+        "GDN Native direct replay/leaf2 vs captured full-block output",
+        traced("native_leaf2", "gdn", "output"),
+        gdn_native_y2,
+    )
+
+    gdn_connected_x_prefix = gdn_input_1[:prefix_length].detach().clone().requires_grad_(True)
+    gdn_connected_x_suffix_1 = gdn_input_1[prefix_length:].detach().clone().requires_grad_(True)
+    gdn_connected_x_suffix_2 = gdn_input_2[prefix_length:].detach().clone().requires_grad_(True)
+
+    from verl.experimental.tpr.gdn.context import GDNTPRAttentionContext
+    from verl.models.mcore.tpr.context import use_tpr_attention_context
+
+    gdn_root_context = GDNTPRAttentionContext(
+        prefix_length=0,
+        suffix_length=prefix_length,
+        batch_size=1,
+        capture_gdn_final_state=True,
+    )
+    with use_tpr_attention_context(gdn_root_context):
+        gdn_connected_y_prefix = _SingleBlockTrace._first_tensor(
+            _invoke_from_trace(connected_gdn, gdn_record_1, gdn_connected_x_prefix)
+        )
+    layer_number = connected_gdn.layer_number
+    if layer_number not in gdn_root_context.new_gdn_states:
+        raise AssertionError("stateful GDN Prefix call did not return its final state")
+    prefix_state = gdn_root_context.new_gdn_states[layer_number]
+
+    gdn_suffix_context_1 = GDNTPRAttentionContext(
+        prefix_length=prefix_length,
+        suffix_length=suffix_length,
+        batch_size=1,
+        initial_gdn_states={layer_number: prefix_state},
+        capture_gdn_final_state=True,
+    )
+    with use_tpr_attention_context(gdn_suffix_context_1):
+        gdn_connected_y_suffix_1 = _SingleBlockTrace._first_tensor(
+            _invoke_from_trace(connected_gdn, gdn_record_1, gdn_connected_x_suffix_1)
+        )
+
+    gdn_suffix_context_2 = GDNTPRAttentionContext(
+        prefix_length=prefix_length,
+        suffix_length=suffix_length,
+        batch_size=1,
+        initial_gdn_states={layer_number: prefix_state},
+        capture_gdn_final_state=True,
+    )
+    with use_tpr_attention_context(gdn_suffix_context_2):
+        gdn_connected_y_suffix_2 = _SingleBlockTrace._first_tensor(
+            _invoke_from_trace(connected_gdn, gdn_record_2, gdn_connected_x_suffix_2)
+        )
+
+    _print_local_tensor_comparison(
+        "GDN Forward/Prefix leaf1 Native Full vs Stateful Split",
+        gdn_native_y1[:prefix_length],
+        gdn_connected_y_prefix,
+    )
+    _print_local_tensor_comparison(
+        "GDN Forward/Prefix leaf2 Native Full vs Stateful Split",
+        gdn_native_y2[:prefix_length],
+        gdn_connected_y_prefix,
+    )
+    _print_local_tensor_comparison(
+        "GDN Forward/Suffix1 Native Full vs Stateful Split",
+        gdn_native_y1[prefix_length:],
+        gdn_connected_y_suffix_1,
+    )
+    _print_local_tensor_comparison(
+        "GDN Forward/Suffix2 Native Full vs Stateful Split",
+        gdn_native_y2[prefix_length:],
+        gdn_connected_y_suffix_2,
+    )
+    print(
+        "GDN Backward dY: identical Native loss-derived dY reused for both paths; "
+        "shared Prefix dY is the sum of leaf1 and leaf2",
+        flush=True,
+    )
+
+    gdn_native_gradients = torch.autograd.grad(
+        outputs=(gdn_native_y1, gdn_native_y2),
+        inputs=(
+            gdn_native_x1,
+            gdn_native_x2,
+            *(parameter for _, parameter in native_gdn_params),
+        ),
+        grad_outputs=(gdn_dy_1.to(gdn_native_y1.dtype), gdn_dy_2.to(gdn_native_y2.dtype)),
+        allow_unused=True,
+    )
+    gdn_connected_gradients = torch.autograd.grad(
+        outputs=(
+            gdn_connected_y_prefix,
+            gdn_connected_y_suffix_1,
+            gdn_connected_y_suffix_2,
+        ),
+        inputs=(
+            gdn_connected_x_prefix,
+            gdn_connected_x_suffix_1,
+            gdn_connected_x_suffix_2,
+            *(parameter for _, parameter in connected_gdn_params),
+        ),
+        grad_outputs=(
+            (gdn_dy_1[:prefix_length] + gdn_dy_2[:prefix_length]).to(gdn_connected_y_prefix.dtype),
+            gdn_dy_1[prefix_length:].to(gdn_connected_y_suffix_1.dtype),
+            gdn_dy_2[prefix_length:].to(gdn_connected_y_suffix_2.dtype),
+        ),
+        allow_unused=True,
+    )
+    gdn_native_dx_1, gdn_native_dx_2 = gdn_native_gradients[:2]
+    gdn_connected_dx_prefix, gdn_connected_dx_suffix_1, gdn_connected_dx_suffix_2 = (
+        gdn_connected_gradients[:3]
+    )
+    if any(
+        gradient is None
+        for gradient in (
+            gdn_native_dx_1,
+            gdn_native_dx_2,
+            gdn_connected_dx_prefix,
+            gdn_connected_dx_suffix_1,
+            gdn_connected_dx_suffix_2,
+        )
+    ):
+        raise AssertionError("GDN local VJP returned a missing input gradient")
+    _print_local_tensor_comparison(
+        "GDN Backward/dInput Prefix sum(Native leaf1 + leaf2) vs Connected",
+        (gdn_native_dx_1[:prefix_length] + gdn_native_dx_2[:prefix_length]),
+        gdn_connected_dx_prefix,
+    )
+    _print_local_tensor_comparison(
+        "GDN Backward/dInput Suffix1 Native vs Connected",
+        gdn_native_dx_1[prefix_length:],
+        gdn_connected_dx_suffix_1,
+    )
+    _print_local_tensor_comparison(
+        "GDN Backward/dInput Suffix2 Native vs Connected",
+        gdn_native_dx_2[prefix_length:],
+        gdn_connected_dx_suffix_2,
+    )
+    gdn_native_parameter_grads, gdn_native_unused = _local_parameter_grad_map(
+        native_gdn, gdn_native_gradients[2:]
+    )
+    gdn_connected_parameter_grads, gdn_connected_unused = _local_parameter_grad_map(
+        connected_gdn, gdn_connected_gradients[3:]
+    )
+    _print_local_parameter_comparison(
+        "GDN Backward/dParameter Native Full vs Stateful Split",
+        gdn_native_parameter_grads,
+        gdn_connected_parameter_grads,
+        gdn_native_unused,
+        gdn_connected_unused,
+    )
+
+    print(
+        "\n===== LOCAL FFN: SAME INPUT + SAME dY (NATIVE FULL vs SPLIT SHAPES) =====",
+        flush=True,
+    )
+    native_mlp = native_model.decoder.layers[0].mlp
+    connected_mlp = connected_model.decoder.layers[0].mlp
+    native_mlp_params = [
+        (name, parameter)
+        for name, parameter in native_mlp.named_parameters()
+        if parameter.requires_grad
+    ]
+    connected_mlp_params = [
+        (name, parameter)
+        for name, parameter in connected_mlp.named_parameters()
+        if parameter.requires_grad
+    ]
+    if [name for name, _ in native_mlp_params] != [name for name, _ in connected_mlp_params]:
+        raise AssertionError("Native/Connected FFN parameter names differ")
+
+    ffn_record_1 = trace.records[("native_leaf1", "ffn")]
+    ffn_record_2 = trace.records[("native_leaf2", "ffn")]
+    ffn_input_1 = traced("native_leaf1", "ffn", "input").to(runtime.device)
+    ffn_input_2_raw = traced("native_leaf2", "ffn", "input").to(runtime.device)
+    ffn_dy_1 = traced("native_leaf1", "ffn", "output_grad").to(runtime.device)
+    ffn_dy_2 = traced("native_leaf2", "ffn", "output_grad").to(runtime.device)
+    if ffn_input_1.shape[0] != prefix_length + suffix_length:
+        raise AssertionError(f"unexpected FFN input shape: {tuple(ffn_input_1.shape)}")
+    if ffn_dy_1.shape != ffn_input_1.shape or ffn_dy_2.shape != ffn_input_1.shape:
+        raise AssertionError("FFN native dY shapes do not match full-sequence inputs")
+    _print_local_tensor_comparison(
+        "FFN captured Native Prefix input/leaf1 vs leaf2",
+        ffn_input_1[:prefix_length],
+        ffn_input_2_raw[:prefix_length],
+    )
+    ffn_input_2 = torch.cat(
+        (ffn_input_1[:prefix_length], ffn_input_2_raw[prefix_length:]), dim=0
+    )
+    ffn_native_x1 = ffn_input_1.detach().clone().requires_grad_(True)
+    ffn_native_x2 = ffn_input_2.detach().clone().requires_grad_(True)
+    ffn_native_y1 = _SingleBlockTrace._first_tensor(
+        _invoke_from_trace(native_mlp, ffn_record_1, ffn_native_x1)
+    )
+    ffn_native_y2 = _SingleBlockTrace._first_tensor(
+        _invoke_from_trace(native_mlp, ffn_record_2, ffn_native_x2)
+    )
+    _print_local_tensor_comparison(
+        "FFN Native direct replay/leaf1 vs captured full-block output",
+        traced("native_leaf1", "ffn", "output"),
+        ffn_native_y1,
+    )
+    _print_local_tensor_comparison(
+        "FFN Native direct replay/leaf2 vs captured full-block output",
+        traced("native_leaf2", "ffn", "output"),
+        ffn_native_y2,
+    )
+
+    ffn_connected_x_prefix = ffn_input_1[:prefix_length].detach().clone().requires_grad_(True)
+    ffn_connected_x_suffix_1 = ffn_input_1[prefix_length:].detach().clone().requires_grad_(True)
+    ffn_connected_x_suffix_2 = ffn_input_2[prefix_length:].detach().clone().requires_grad_(True)
+    ffn_connected_y_prefix = _SingleBlockTrace._first_tensor(
+        _invoke_from_trace(connected_mlp, ffn_record_1, ffn_connected_x_prefix)
+    )
+    ffn_connected_y_suffix_1 = _SingleBlockTrace._first_tensor(
+        _invoke_from_trace(connected_mlp, ffn_record_1, ffn_connected_x_suffix_1)
+    )
+    ffn_connected_y_suffix_2 = _SingleBlockTrace._first_tensor(
+        _invoke_from_trace(connected_mlp, ffn_record_2, ffn_connected_x_suffix_2)
+    )
+
+    _print_local_tensor_comparison(
+        "FFN Forward/Prefix leaf1 Native Full vs Split",
+        ffn_native_y1[:prefix_length],
+        ffn_connected_y_prefix,
+    )
+    _print_local_tensor_comparison(
+        "FFN Forward/Prefix leaf2 Native Full vs Split",
+        ffn_native_y2[:prefix_length],
+        ffn_connected_y_prefix,
+    )
+    _print_local_tensor_comparison(
+        "FFN Forward/Suffix1 Native Full vs Split",
+        ffn_native_y1[prefix_length:],
+        ffn_connected_y_suffix_1,
+    )
+    _print_local_tensor_comparison(
+        "FFN Forward/Suffix2 Native Full vs Split",
+        ffn_native_y2[prefix_length:],
+        ffn_connected_y_suffix_2,
+    )
+    print(
+        "FFN Backward dY: identical Native loss-derived dY reused for both paths; "
+        "shared Prefix dY is the sum of leaf1 and leaf2",
+        flush=True,
+    )
+
+    ffn_native_gradients = torch.autograd.grad(
+        outputs=(ffn_native_y1, ffn_native_y2),
+        inputs=(
+            ffn_native_x1,
+            ffn_native_x2,
+            *(parameter for _, parameter in native_mlp_params),
+        ),
+        grad_outputs=(ffn_dy_1.to(ffn_native_y1.dtype), ffn_dy_2.to(ffn_native_y2.dtype)),
+        allow_unused=True,
+    )
+    ffn_connected_gradients = torch.autograd.grad(
+        outputs=(
+            ffn_connected_y_prefix,
+            ffn_connected_y_suffix_1,
+            ffn_connected_y_suffix_2,
+        ),
+        inputs=(
+            ffn_connected_x_prefix,
+            ffn_connected_x_suffix_1,
+            ffn_connected_x_suffix_2,
+            *(parameter for _, parameter in connected_mlp_params),
+        ),
+        grad_outputs=(
+            (ffn_dy_1[:prefix_length] + ffn_dy_2[:prefix_length]).to(ffn_connected_y_prefix.dtype),
+            ffn_dy_1[prefix_length:].to(ffn_connected_y_suffix_1.dtype),
+            ffn_dy_2[prefix_length:].to(ffn_connected_y_suffix_2.dtype),
+        ),
+        allow_unused=True,
+    )
+    ffn_native_dx_1, ffn_native_dx_2 = ffn_native_gradients[:2]
+    ffn_connected_dx_prefix, ffn_connected_dx_suffix_1, ffn_connected_dx_suffix_2 = (
+        ffn_connected_gradients[:3]
+    )
+    if any(
+        gradient is None
+        for gradient in (
+            ffn_native_dx_1,
+            ffn_native_dx_2,
+            ffn_connected_dx_prefix,
+            ffn_connected_dx_suffix_1,
+            ffn_connected_dx_suffix_2,
+        )
+    ):
+        raise AssertionError("FFN local VJP returned a missing input gradient")
+    _print_local_tensor_comparison(
+        "FFN Backward/dInput Prefix sum(Native leaf1 + leaf2) vs Split",
+        (ffn_native_dx_1[:prefix_length] + ffn_native_dx_2[:prefix_length]),
+        ffn_connected_dx_prefix,
+    )
+    _print_local_tensor_comparison(
+        "FFN Backward/dInput Suffix1 Native vs Split",
+        ffn_native_dx_1[prefix_length:],
+        ffn_connected_dx_suffix_1,
+    )
+    _print_local_tensor_comparison(
+        "FFN Backward/dInput Suffix2 Native vs Split",
+        ffn_native_dx_2[prefix_length:],
+        ffn_connected_dx_suffix_2,
+    )
+    ffn_native_parameter_grads, ffn_native_unused = _local_parameter_grad_map(
+        native_mlp, ffn_native_gradients[2:]
+    )
+    ffn_connected_parameter_grads, ffn_connected_unused = _local_parameter_grad_map(
+        connected_mlp, ffn_connected_gradients[3:]
+    )
+    _print_local_parameter_comparison(
+        "FFN Backward/dParameter Native Full vs Split",
+        ffn_native_parameter_grads,
+        ffn_connected_parameter_grads,
+        ffn_native_unused,
+        ffn_connected_unused,
+    )
+
+    print(
+        "\nLOCAL_GDN_FFN_SAME_INPUT_SAME_DY_COMPLETE "
+        "prefix=64 suffix=64 branches=2",
         flush=True,
     )
