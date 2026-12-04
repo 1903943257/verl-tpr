@@ -864,7 +864,7 @@ def test_24_layer_hybrid_18gdn_6fa_stateful_full_vs_split(runtime):
 
 def test_24_layer_pure_gdn_stateful_full_vs_split(runtime):
     """Run Stateful Full vs Stateful Split on a 24-layer all-GDN model."""
-    print("\\n\\n######## 24-LAYER PURE GDN: 24 GDN + 0 FA ########", flush=True)
+    print("######## 24-LAYER PURE GDN: 24 GDN + 0 FA ########", flush=True)
     _seed_model_parallel(360425)
     pattern = (1,) * 24
     model = make_qwen35_model(
