@@ -22,6 +22,11 @@ Compare, with the same module instance and weights:
 Both a standalone GDN module and a complete one-layer GDN+FFN+Residual
 Transformer block are tested. For each path, report natural-loss gradients
 and VJPs using the exact dY produced by Native Full.
+
+Run from the verl repository root::
+
+    torchrun --master_addr=127.0.0.1 --master_port=29575 --nproc_per_node=1 \
+      -m pytest -s -v tests/models/mcore/tpr/linear/test_gdn_three_execution_paths_npu.py
 """
 
 from __future__ import annotations
@@ -770,8 +775,12 @@ def test_single_gdn_ffn_residual_three_execution_paths(runtime):
         attention_pattern=(1,),
     )
     model.train()
+    assert model.config.num_layers == 1
     assert model.config.attention_dropout == model.config.hidden_dropout == 0
+    from verl.experimental.tpr.gdn.model import TPRGatedDeltaNet
+
     layer = model.decoder.layers[0]
+    assert isinstance(layer.self_attention, TPRGatedDeltaNet)
     trace = _ThreePathTrace(model)
 
     prefix_tokens = (
