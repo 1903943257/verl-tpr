@@ -42,7 +42,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import inspect
-import os
 
 import pytest
 import torch
@@ -51,7 +50,6 @@ import torch.nn.functional as F
 from verl.utils.device import is_torch_npu_available
 
 from ._gdn_npu_test_utils import (
-    DTYPE,
     VOCAB_SIZE,
     assert_attention_pattern,
     assert_hybrid_architecture,
@@ -64,7 +62,6 @@ if not is_torch_npu_available(check_device=True):
 
 SEQUENCE_LENGTH = 128
 PREFIX_LENGTH = 64
-SUFFIX_LENGTH = SEQUENCE_LENGTH - PREFIX_LENGTH
 EXECUTION_MODES = ("native_full", "stateful_full", "stateful_split")
 
 
@@ -435,8 +432,6 @@ def _run_execution_path(
     fa_layer_numbers,
     trace,
 ):
-    from verl.models.mcore.tpr.context import use_tpr_attention_context
-
     device = next(model.parameters()).device
     if mode == "native_full":
         tokens_device = tokens.to(device=device, dtype=torch.long)
