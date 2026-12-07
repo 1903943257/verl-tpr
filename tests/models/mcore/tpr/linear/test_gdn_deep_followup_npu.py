@@ -327,8 +327,11 @@ def _use_pytorch_fp32_gdn_primitives():
     records = {"conv": [], "gdr": []}
 
     def conv(x, weight, bias, *, activation, initial_state, output_final_state=True):
+        # TPR wrapper receives nn.Conv1d weight [C,1,W] squeezed to [C,W];
+        # the primitive reference consumes [W,C], as the original helper does.
+        primitive_weight = weight.transpose(0, 1).contiguous()
         output, state = _torch_causal_conv1d_fp32(
-            x, weight, bias,
+            x, primitive_weight, bias,
             activation=activation,
             initial_state=initial_state,
             output_final_state=output_final_state,
