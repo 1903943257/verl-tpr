@@ -552,6 +552,222 @@ def _build_fp32(runtime):
         return _model(runtime, 24)
 
 
+def _torch_causal_conv1d_bf16(
+    x, weight, bias, *, activation, initial_state, output_final_state=True
+):
+    """BF16-boundary causal Conv reference with FP32 accumulation.
+
+    The model-facing input, weight, bias and convolution state are BF16.
+    The reference computes the convolution in FP32, then rounds output and
+    raw-input final state back to BF16, matching the primitive's IO contract.
+    """
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise TypeError(f"BF16 Conv reference received x={x.dtype}, weight={weight.dtype}")
+    if bias is not None and bias.dtype != torch.bfloat16:
+        raise TypeError(f"BF16 Conv reference received bias={bias.dtype}")
+    if initial_state is not None and initial_state.dtype != torch.bfloat16:
+        raise TypeError(f"BF16 Conv reference received state={initial_state.dtype}")
+
+    output, state = _torch_causal_conv1d_fp32(
+        x.float(),
+        weight.float(),
+        None if bias is None else bias.float(),
+        activation=activation,
+        initial_state=None if initial_state is None else initial_state.float(),
+        output_final_state=output_final_state,
+    )
+    return output.to(torch.bfloat16), (
+        None if state is None else state.to(torch.bfloat16)
+    )
+
+
+def _torch_gated_delta_rule_bf16(
+    query, key, value, *, g, beta, initial_state,
+    output_final_state=True, chunk_size=64,
+):
+    """BF16 GDR IO with FP32 recurrence/accumulation.
+
+    MindSpeed's GDR contract uses BF16 q/k/v/beta, FP32 gate and FP32
+    recurrent state. Keep those boundary dtypes, promote BF16 operands for
+    the differentiable PyTorch recurrence, and round only the output to BF16.
+    """
+    if any(t.dtype != torch.bfloat16 for t in (query, key, value, beta)):
+        raise TypeError(
+            "BF16 GDR reference requires BF16 q/k/v/beta, got "
+            f"{tuple(str(t.dtype) for t in (query, key, value, beta))}"
+        )
+    if g.dtype != torch.float32:
+        raise TypeError(f"BF16 GDR reference requires FP32 g, got {g.dtype}")
+    if initial_state is not None and initial_state.dtype != torch.float32:
+        raise TypeError(
+            f"BF16 GDR reference requires FP32 recurrent state, got {initial_state.dtype}"
+        )
+
+    output, state = _torch_gated_delta_rule_fp32(
+        query.float(),
+        key.float(),
+        value.float(),
+        g=g,
+        beta=beta.float(),
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        chunk_size=chunk_size,
+    )
+    return output.to(query.dtype), state
+
+
+@contextmanager
+def _use_pytorch_bf16_gdn_primitives():
+    """Patch TPR primitive seams with differentiable PyTorch BF16-boundary refs."""
+    import verl.experimental.tpr.gdn.model as seam
+
+    records = {"conv": [], "gdr": []}
+
+    def conv(x, weight, bias, *, activation, initial_state, output_final_state=True):
+        # The seam passes nn.Conv1d weight [C,W]; the reference consumes [W,C].
+        primitive_weight = weight.transpose(0, 1).contiguous()
+        output, state = _torch_causal_conv1d_bf16(
+            x,
+            primitive_weight,
+            bias,
+            activation=activation,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+        )
+        dtypes = tuple(
+            str(t.dtype) for t in (x, weight, bias, initial_state, output, state)
+            if t is not None
+        )
+        records["conv"].append(dtypes)
+        return output, state
+
+    def gdr(query, key, value, *, g, beta, initial_state, output_final_state=True):
+        output, state = _torch_gated_delta_rule_bf16(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            chunk_size=64,
+        )
+        dtypes = tuple(
+            str(t.dtype) for t in (query, key, value, g, beta, initial_state, output, state)
+            if t is not None
+        )
+        records["gdr"].append(dtypes)
+        return output, state
+
+    with patch.object(seam, "_stage1_causal_conv1d", conv), patch.object(
+        seam, "_stage1_gated_delta_rule", gdr
+    ):
+        yield records
+
+
+def _torch_bf16_run(model, tokens, mode, full_dy=None):
+    trace = _FocusedTrace(model, LAYERS)
+    try:
+        with _use_pytorch_bf16_gdn_primitives() as records:
+            logits, tags, _, _ = _forward(model, tokens, mode, trace)
+            dy = _logit_dy(logits, tokens) if full_dy is None else full_dy.to(
+                device=logits.device, dtype=torch.bfloat16
+            )
+            named = [
+                (name, param) for name, param in _named_parameters(model)
+                if name.startswith("decoder.layers.")
+            ]
+
+            targets = {}
+            for layer in LAYERS:
+                for tag in tags:
+                    x, y = trace.records[(tag, layer, "block")]
+                    targets[id(x)] = x
+                    targets[id(y)] = y
+            target_values = tuple(targets.values())
+            gradients = torch.autograd.grad(
+                logits,
+                (*target_values, *(param for _, param in named)),
+                grad_outputs=dy,
+                allow_unused=False,
+            )
+            by_id = dict(zip(targets.keys(), gradients[:len(target_values)], strict=True))
+
+            snapshot = {}
+            for layer in LAYERS:
+                pairs = [trace.records[(tag, layer, "block")] for tag in tags]
+                xs = [pair[0] for pair in pairs]
+                ys = [pair[1] for pair in pairs]
+                cat = lambda values: values[0] if len(values) == 1 else torch.cat(values, dim=0)
+                snapshot[(layer, "x")] = _cpu(cat(xs))
+                snapshot[(layer, "y")] = _cpu(cat(ys))
+                snapshot[(layer, "dx")] = _cpu(cat([by_id[id(t)] for t in xs]))
+                snapshot[(layer, "dy")] = _cpu(cat([by_id[id(t)] for t in ys]))
+
+            expected_calls = len(tags) * len(LAYERS)
+            if len(records["conv"]) != expected_calls or len(records["gdr"]) != expected_calls:
+                raise AssertionError(
+                    f"unexpected BF16 primitive calls: conv={len(records['conv'])}, "
+                    f"gdr={len(records['gdr'])}, expected={expected_calls}"
+                )
+            if logits.dtype != torch.bfloat16 or dy.dtype != torch.bfloat16:
+                raise AssertionError(f"BF16 logits/dY expected, got {logits.dtype}/{dy.dtype}")
+            if any(param.dtype != torch.bfloat16 for _, param in named):
+                raise AssertionError("decoder parameters are not all BF16")
+
+            # Conv boundary tensors are BF16; GDR keeps g and recurrent state FP32.
+            for call in records["conv"]:
+                if set(call) != {"torch.bfloat16"}:
+                    raise AssertionError(f"unexpected BF16 Conv dtypes: {call}")
+            for call in records["gdr"]:
+                if not set(call).issubset({"torch.bfloat16", "torch.float32"}):
+                    raise AssertionError(f"unexpected BF16 GDR dtypes: {call}")
+                if "torch.float32" not in call:
+                    raise AssertionError(f"GDR FP32 gate/state missing: {call}")
+
+            print(
+                f"PYTORCH_BF16_CORE mode={mode} conv_calls={len(records['conv'])} "
+                f"gdr_calls={len(records['gdr'])} conv_io=bf16 "
+                "gdr_qkv_beta=bf16_g_state=fp32 "
+                f"logits={logits.dtype} dY={dy.dtype} params=bf16",
+                flush=True,
+            )
+            return {
+                "logits": _cpu(logits),
+                "dy": _cpu(dy),
+                "trace": snapshot,
+                "params": _grad_map(named, gradients[len(target_values):], f"pytorch_bf16/{mode}"),
+            }
+    finally:
+        trace.close()
+
+
+def test_24_layer_gdn_pytorch_bf16_reference(runtime):
+    """24-layer Full/Split with BF16 model boundaries and PyTorch GDN primitives."""
+    _check_pytorch_primitives_against_bf16_ops(runtime)
+    tokens = _make_tokens()
+    model = _model(runtime, 24)
+
+    for name, param in model.named_parameters():
+        if name.startswith("decoder.layers.") and param.dtype != torch.bfloat16:
+            raise AssertionError(f"{name} has dtype {param.dtype}, expected BF16")
+
+    print(
+        "===== 24-LAYER GDN PYTORCH BF16 REFERENCE: FULL vs SPLIT =====",
+        flush=True,
+    )
+    full = _torch_bf16_run(model, tokens, "full")
+    split = _torch_bf16_run(model, tokens, "split", full["dy"])
+    _precision_report("PRECISION/PYTORCH_BF16", full, split)
+    print(
+        "GDN_PYTORCH_BF16_REFERENCE_COMPLETE "
+        "conv=PyTorch-FP32-accum/BF16-IO "
+        "gdr=PyTorch-FP32-recurrence/BF16-qkv-output "
+        "model=BF16",
+        flush=True,
+    )
+
+
 def test_24_layer_gdn_pytorch_fp32_reference(runtime):
     """24-layer Full/Split comparison with all GDN primitives in PyTorch FP32."""
     _check_pytorch_primitives_against_bf16_ops(runtime)
