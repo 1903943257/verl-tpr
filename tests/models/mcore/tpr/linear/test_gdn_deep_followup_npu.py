@@ -485,7 +485,7 @@ def _check_pytorch_primitives_against_bf16_ops(runtime):
     k = F.normalize(torch.randn(1, 64, 16, 128, device=device), dim=-1).to(bf16)
     v = (torch.randn(1, 64, 16, 128, device=device) * 0.05).to(bf16)
     g = -torch.rand(1, 64, 16, device=device, dtype=torch.float32) * 0.05
-    beta = torch.rand(1, 64, 16, device=device, dtype=torch.float32)
+    beta = torch.rand(1, 64, 16, device=device, dtype=torch.float32).to(bf16)
     initial_recurrent = torch.randn(
         1, 16, 128, 128, device=device, dtype=torch.float32
     ) * 0.01
@@ -499,7 +499,7 @@ def _check_pytorch_primitives_against_bf16_ops(runtime):
     )
     torch_o, torch_state = _torch_gated_delta_rule_fp32(
         q.float(), k.float(), v.float(),
-        g=g, beta=beta, initial_state=initial_recurrent,
+        g=g, beta=beta.float(), initial_state=initial_recurrent,
         output_final_state=True, chunk_size=64,
     )
     gdr_output_error = _relative_l2(native_o, torch_o.to(native_o.dtype))
