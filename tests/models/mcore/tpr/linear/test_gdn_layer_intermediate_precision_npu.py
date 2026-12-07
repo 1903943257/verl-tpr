@@ -263,9 +263,7 @@ def _pytorch_gdn_primitives(
                 activation=activation,
                 initial_state=initial_state,
                 output_final_state=output_final_state,
-                trace=lambda name, tensor: _record_tree(
-                    records, f"gdn.conv.internal.{name}", tensor
-                ),
+                trace=conv_trace,
             )
         _record_tree(records, "gdn.conv.output", output)
         _record_tree(records, "gdn.conv.final_state", state)
@@ -305,9 +303,7 @@ def _pytorch_gdn_primitives(
                 initial_state=initial_state,
                 output_final_state=output_final_state,
                 chunk_size=64,
-                trace=lambda name, tensor: _record_tree(
-                    records, f"gdn.gdr.internal.{name}", tensor
-                ),
+                trace=gdr_trace,
             )
         _record_tree(records, "gdn.gdr.output", output)
         _record_tree(records, "gdn.gdr.final_state", state)
