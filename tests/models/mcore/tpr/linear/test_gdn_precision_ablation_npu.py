@@ -356,6 +356,46 @@ def _run_variant(model, tokens, mode, variant, *, full_dy=None,
                     f"expected={expected_calls}"
                 )
 
+            if variant == "p3_gdn_scalars" and any(
+                record["beta"] != "torch.float32"
+                for record in primitive_records["gdr"]
+            ):
+                raise AssertionError("P3 beta did not reach the GDR reference in FP32")
+            if variant == "p4_conv_to_gdr":
+                if any(record["output"] != "torch.float32" for record in primitive_records["conv"]):
+                    raise AssertionError("P4 Conv output was not retained in FP32")
+                if any(
+                    record[key] != "torch.float32"
+                    for record in primitive_records["gdr"]
+                    for key in ("q", "k", "v")
+                ):
+                    raise AssertionError("P4 Q/K/V did not reach GDR in FP32")
+                if any(record["output"] != "torch.bfloat16" for record in primitive_records["gdr"]):
+                    raise AssertionError("P4 GDR output should remain BF16")
+            if variant == "p5_gdr_to_norm" and any(
+                record["output"] != "torch.float32"
+                for record in primitive_records["gdr"]
+            ):
+                raise AssertionError("P5 GDR output was not retained in FP32")
+
+            if variant.startswith("p2_residual_"):
+                interval = int(variant.rsplit("_", 1)[1])
+                boundaries = {
+                    number for number in range(1, len(LAYERS))
+                    if number % interval == 0
+                }
+                for tag in tags:
+                    for layer_number in LAYERS:
+                        _, layer_output = trace.records[(tag, layer_number, "block")]
+                        expected_dtype = (
+                            BF16 if layer_number in boundaries else torch.float32
+                        )
+                        if layer_output.dtype != expected_dtype:
+                            raise AssertionError(
+                                f"P2 interval={interval} {tag}/layer={layer_number}: "
+                                f"expected output {expected_dtype}, got {layer_output.dtype}"
+                            )
+
             if variant == "p1_master_grad":
                 if any(parameter.dtype != torch.float32 for _, parameter in named):
                     raise AssertionError("P1 decoder master parameters must all be FP32")
