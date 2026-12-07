@@ -245,6 +245,9 @@ def _pytorch_gdn_primitives(precision: str, records: dict):
                 activation=activation,
                 initial_state=initial_state,
                 output_final_state=output_final_state,
+                trace=lambda name, tensor: _record_tree(
+                    records, f"gdn.conv.internal.{name}", tensor
+                ),
             )
         else:
             output, state = _torch_causal_conv1d_bf16(
@@ -254,6 +257,9 @@ def _pytorch_gdn_primitives(precision: str, records: dict):
                 activation=activation,
                 initial_state=initial_state,
                 output_final_state=output_final_state,
+                trace=lambda name, tensor: _record_tree(
+                    records, f"gdn.conv.internal.{name}", tensor
+                ),
             )
         _record_tree(records, "gdn.conv.output", output)
         _record_tree(records, "gdn.conv.final_state", state)
@@ -275,6 +281,9 @@ def _pytorch_gdn_primitives(precision: str, records: dict):
                 initial_state=initial_state,
                 output_final_state=output_final_state,
                 chunk_size=64,
+                trace=lambda name, tensor: _record_tree(
+                    records, f"gdn.gdr.internal.{name}", tensor
+                ),
             )
         else:
             output, state = _torch_gated_delta_rule_bf16(
@@ -286,6 +295,9 @@ def _pytorch_gdn_primitives(precision: str, records: dict):
                 initial_state=initial_state,
                 output_final_state=output_final_state,
                 chunk_size=64,
+                trace=lambda name, tensor: _record_tree(
+                    records, f"gdn.gdr.internal.{name}", tensor
+                ),
             )
         _record_tree(records, "gdn.gdr.output", output)
         _record_tree(records, "gdn.gdr.final_state", state)
