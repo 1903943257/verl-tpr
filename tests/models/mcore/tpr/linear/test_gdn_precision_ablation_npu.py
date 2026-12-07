@@ -156,15 +156,52 @@ class _FP32ResidualBDAFactory(nn.Module):
         return _fp32_residual_bda_factory(training, fused)
 
 
+class _BF16InputNormWrapper(nn.Module):
+    """Run an existing BF16-weight RMSNorm on a BF16 view of FP32 residual."""
+
+    def __init__(self, norm: nn.Module, records: list, label: str):
+        super().__init__()
+        self.norm = norm
+        self.records = records
+        self.label = label
+
+    def forward(self, hidden_states, *args, **kwargs):
+        if not isinstance(hidden_states, torch.Tensor):
+            raise TypeError(
+                f"{self.label} expected Tensor input, got {type(hidden_states)}"
+            )
+        input_dtype = hidden_states.dtype
+        if input_dtype == torch.float32:
+            norm_input = hidden_states.to(BF16)
+        elif input_dtype == BF16:
+            norm_input = hidden_states
+        else:
+            raise TypeError(
+                f"{self.label} expected FP32 residual or BF16 boundary, got {input_dtype}"
+            )
+        output = self.norm(norm_input, *args, **kwargs)
+        value = output[0] if isinstance(output, tuple) else output
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"{self.label} returned unexpected output {type(value)}")
+        if value.dtype != BF16:
+            raise AssertionError(
+                f"{self.label} must return BF16 branch output, got {value.dtype}"
+            )
+        self.records.append(
+            (self.label, str(input_dtype), str(norm_input.dtype), str(value.dtype))
+        )
+        return output
+
+
 @contextmanager
 def _fp32_residual_boundary_scope(model, interval: int):
-    """P2: make both residual adds FP32, then optionally round every N layers.
+    """P2: FP32 residual accumulation with BF16 Norm/branch compute.
 
-    Do not rely on the installed Megatron BDA implementation to preserve
-    residual dtype: some MindSpeed/Megatron versions fuse/cast the add back
-    to the branch dtype. This diagnostic explicitly replaces only the two
-    BDA factories on each layer. Model parameters and branch computations
-    remain BF16. Test dropout is zero, as asserted by the shared model helper.
+    The FP32 residual is retained by TransformerLayer before its Norm call.
+    The Norm wrapper receives a BF16 view only for branch computation; this
+    does not overwrite or downcast the separately held FP32 residual.
+    The branch output is promoted for the residual add. Optional interval
+    hooks round the completed block output back to BF16 every N layers.
     """
     if interval not in (4, 8, 24):
         raise ValueError(f"unsupported residual interval: {interval}")
@@ -181,58 +218,25 @@ def _fp32_residual_boundary_scope(model, interval: int):
         if number < len(model.decoder.layers) and number % interval == 0
     ]
 
-    def cast_norm_branch_input(module, args, kwargs):
-        # Keep the residual stream FP32, but preserve the native BF16 Norm /
-        # projection branch. The residual is captured separately by
-        # _run_input_layernorm/_pre_mlp_layernorm_and_residual before BDA.
-        if args and isinstance(args[0], torch.Tensor):
-            source = args[0]
-            if source.dtype == torch.float32:
-                norm_records.append(("input", str(source.dtype), str(BF16)))
-                return (source.to(BF16), *args[1:]), kwargs
-            norm_records.append(("input", str(source.dtype), str(source.dtype)))
-            return None
-        updated = dict(kwargs)
-        for key in ("hidden_states", "input", "x"):
-            value = updated.get(key)
-            if isinstance(value, torch.Tensor):
-                if value.dtype == torch.float32:
-                    norm_records.append(("input", str(value.dtype), str(BF16)))
-                    updated[key] = value.to(BF16)
-                    return args, updated
-                norm_records.append(("input", str(value.dtype), str(value.dtype)))
-                return None
-        raise TypeError(
-            f"could not locate RMSNorm input for {type(module).__name__}"
-        )
-
-    def record_norm_output(module, args, kwargs, output):
-        value = output[0] if isinstance(output, tuple) else output
-        if not isinstance(value, torch.Tensor):
-            raise TypeError(f"unexpected RMSNorm output: {type(output)}")
-        norm_records.append(("output", str(value.dtype), str(value.dtype)))
-        if value.dtype != BF16:
-            raise AssertionError(
-                f"P2 Norm branch must return BF16, got {value.dtype}"
-            )
-
     for number, layer in enumerate(model.decoder.layers, start=1):
         if not getattr(layer.config, "fp32_residual_connection", False):
             raise AssertionError(
                 f"P2 layer {number} did not receive fp32_residual_connection=True"
             )
-        for norm_name in ("input_layernorm", "pre_mlp_layernorm"):
-            norm_module = getattr(layer, norm_name)
-            handles.append(
-                norm_module.register_forward_pre_hook(
-                    cast_norm_branch_input, with_kwargs=True
-                )
+
+        # Replace the Norm modules, rather than relying on forward hooks.
+        # The wrapper makes the actual NPU RMSNorm call BF16/BF16 while the
+        # TransformerLayer still holds its original FP32 residual separately.
+        for attr in ("input_layernorm", "pre_mlp_layernorm"):
+            original_norm = getattr(layer, attr)
+            if not isinstance(original_norm, nn.Module):
+                raise TypeError(f"P2 {attr} is not an nn.Module: {type(original_norm)}")
+            wrapper = _BF16InputNormWrapper(
+                original_norm, norm_records, f"layer={number}/{attr}"
             )
-            handles.append(
-                norm_module.register_forward_hook(
-                    record_norm_output, with_kwargs=True
-                )
-            )
+            setattr(layer, attr, wrapper)
+            originals.append((layer, attr, original_norm, "norm"))
+
         for attr in ("self_attn_bda", "mlp_bda"):
             original = getattr(layer, attr)
             if isinstance(original, nn.Module):
@@ -244,6 +248,20 @@ def _fp32_residual_boundary_scope(model, interval: int):
                 object.__setattr__(layer, attr, replacement)
                 restore_kind = "plain"
             originals.append((layer, attr, original, restore_kind))
+
+    # The last decoder hidden also enters the final RMSNorm. It is a BF16
+    # branch boundary; do not send FP32 x with BF16 gamma to npu_rms_norm.
+    decoder = model.decoder
+    final_norm = getattr(decoder, "final_layernorm", None)
+    if final_norm is not None:
+        if not isinstance(final_norm, nn.Module):
+            raise TypeError(f"P2 final_layernorm is not a module: {type(final_norm)}")
+        setattr(
+            decoder,
+            "final_layernorm",
+            _BF16InputNormWrapper(final_norm, norm_records, "decoder/final_layernorm"),
+        )
+        originals.append((decoder, "final_layernorm", final_norm, "norm"))
 
     def cast_layer_output(module, args, kwargs, output):
         if not isinstance(output, tuple) or not output or not isinstance(output[0], torch.Tensor):
@@ -259,31 +277,27 @@ def _fp32_residual_boundary_scope(model, interval: int):
                 layer.register_forward_hook(cast_layer_output, with_kwargs=True)
             )
         print(
-            f"P2_FP32_RESIDUAL interval={interval} "
-            f"bda_fp32=True norm_branch_input=bf16 norm_branch_output=bf16 "
+            f"P2_FP32_RESIDUAL interval={interval} bda_fp32=True "
+            "norm_input_boundary=bf16 norm_weight=bf16 norm_output=bf16 "
             f"round_back_to_bf16_after_layers={boundaries}",
             flush=True,
         )
         yield
         if not norm_records:
-            raise AssertionError("P2 did not execute the Norm dtype hooks")
-        if any(record[2] != str(BF16) for record in norm_records):
-            raise AssertionError(f"P2 Norm branch did not stay BF16: {norm_records}")
+            raise AssertionError("P2 did not execute the wrapped Norm modules")
+        if any(record[2] != str(BF16) or record[3] != str(BF16) for record in norm_records):
+            raise AssertionError(f"P2 Norm boundary was not BF16: {norm_records}")
         print(
-            f"P2_NORM_BOUNDARY interval={interval} "
-            f"norm_calls={len(norm_records)//2} "
-            f"source_dtypes={sorted({record[1] for record in norm_records if record[0]=='input'})} "
-            f"norm_output_dtypes={sorted({record[2] for record in norm_records if record[0]=='output'})}",
+            f"P2_NORM_BOUNDARY interval={interval} calls={len(norm_records)} "
+            f"source_dtypes={sorted({record[1] for record in norm_records})} "
+            "norm_inputs=['torch.bfloat16'] norm_outputs=['torch.bfloat16']",
             flush=True,
         )
     finally:
         for handle in handles:
             handle.remove()
-        for layer, attr, original, restore_kind in reversed(originals):
-            if restore_kind == "module":
-                setattr(layer, attr, original)
-            else:
-                object.__setattr__(layer, attr, original)
+        for module, attr, original, restore_kind in reversed(originals):
+            setattr(module, attr, original)
 
 
 @contextmanager
