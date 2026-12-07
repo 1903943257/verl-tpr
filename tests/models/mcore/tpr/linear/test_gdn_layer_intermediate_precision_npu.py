@@ -224,7 +224,9 @@ def _capture_layer_intermediates(layer, records: dict):
 
 
 @contextmanager
-def _pytorch_gdn_primitives(precision: str, records: dict):
+def _pytorch_gdn_primitives(
+    precision: str, records: dict, *, capture_internal: bool = True
+):
     """Use the same differentiable PyTorch GDN equations with selected IO dtypes."""
     import verl.experimental.tpr.gdn.model as seam
 
@@ -237,6 +239,12 @@ def _pytorch_gdn_primitives(precision: str, records: dict):
         _record_tree(records, "gdn.conv.bias", bias)
         _record_tree(records, "gdn.conv.initial_state", initial_state)
         primitive_weight = weight.transpose(0, 1).contiguous()
+        conv_trace = (
+            (lambda name, tensor: _record_tree(
+                records, f"gdn.conv.internal.{name}", tensor
+            ))
+            if capture_internal else None
+        )
         if precision == "fp32":
             output, state = _torch_causal_conv1d_fp32(
                 x,
@@ -245,9 +253,7 @@ def _pytorch_gdn_primitives(precision: str, records: dict):
                 activation=activation,
                 initial_state=initial_state,
                 output_final_state=output_final_state,
-                trace=lambda name, tensor: _record_tree(
-                    records, f"gdn.conv.internal.{name}", tensor
-                ),
+                trace=conv_trace,
             )
         else:
             output, state = _torch_causal_conv1d_bf16(
@@ -271,6 +277,12 @@ def _pytorch_gdn_primitives(precision: str, records: dict):
             ("g", g), ("beta", beta), ("initial_state", initial_state),
         ):
             _record_tree(records, f"gdn.gdr.{name}", tensor)
+        gdr_trace = (
+            (lambda name, tensor: _record_tree(
+                records, f"gdn.gdr.internal.{name}", tensor
+            ))
+            if capture_internal else None
+        )
         if precision == "fp32":
             output, state = _torch_gated_delta_rule_fp32(
                 query,
@@ -281,9 +293,7 @@ def _pytorch_gdn_primitives(precision: str, records: dict):
                 initial_state=initial_state,
                 output_final_state=output_final_state,
                 chunk_size=64,
-                trace=lambda name, tensor: _record_tree(
-                    records, f"gdn.gdr.internal.{name}", tensor
-                ),
+                trace=gdr_trace,
             )
         else:
             output, state = _torch_gated_delta_rule_bf16(
@@ -403,7 +413,9 @@ def _run_one_layer(model, layer_number: int, common_input_cpu: torch.Tensor, pre
 def _capture_common_inputs(fp32_model, tokens):
     trace = _FocusedTrace(fp32_model, SELECTED_LAYERS)
     try:
-        with _pytorch_gdn_primitives("fp32", {}), torch.no_grad():
+        with _pytorch_gdn_primitives(
+            "fp32", {}, capture_internal=False
+        ), torch.no_grad():
             _forward(fp32_model, tokens, "full", trace)
         common = {}
         natural = {}
