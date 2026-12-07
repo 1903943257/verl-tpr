@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 
 from verl.utils.device import is_torch_npu_available
+from verl.workers.engine.megatron.tpr.executor import build_suffix_rotary_pos_emb
 
 from .test_gdn_deep_stateful_diagnostics_npu import (
     _FocusedTrace,
@@ -324,26 +325,29 @@ def _run_one_layer(model, layer_number: int, common_input_cpu: torch.Tensor, pre
     _record_tree(records, "state.conv_final", state.conv_state)
     _record_tree(records, "state.recurrent_final", state.recurrent_state)
 
-    required = (
-        "input_norm.output.0",
-        "gdn.in_proj.output.0",
-        "gdn.conv.output",
-        "gdn.qkv_prepare.query",
-        "gdn.qkv_prepare.key",
-        "gdn.qkv_prepare.value",
-        "gdn.gate_beta.g",
-        "gdn.gdr.output",
-        "gdn.gated_norm.output",
-        "gdn.out_proj.output.0",
-        "attention_residual.output",
-        "pre_mlp_norm.output.0",
-        "mlp.fc1.output.0",
-        "mlp.activation_output",
-        "mlp.fc2.output.0",
-        "mlp_residual.output",
-        "layer.output",
+    required_any = (
+        ("input_norm.output", "input_norm.output.0"),
+        ("gdn.in_proj.output.0", "gdn.in_proj.output"),
+        ("gdn.conv.output",),
+        ("gdn.qkv_prepare.query",),
+        ("gdn.qkv_prepare.key",),
+        ("gdn.qkv_prepare.value",),
+        ("gdn.gate_beta.g",),
+        ("gdn.gdr.output",),
+        ("gdn.gated_norm.output",),
+        ("gdn.out_proj.output.0", "gdn.out_proj.output"),
+        ("attention_residual.output",),
+        ("pre_mlp_norm.output", "pre_mlp_norm.output.0"),
+        ("mlp.fc1.output.0", "mlp.fc1.output"),
+        ("mlp.activation_output",),
+        ("mlp.fc2.output.0", "mlp.fc2.output"),
+        ("mlp_residual.output",),
+        ("layer.output",),
     )
-    missing = [name for name in required if name not in records]
+    missing = [
+        "/".join(names) for names in required_any
+        if not any(name in records for name in names)
+    ]
     if missing:
         raise AssertionError(
             f"layer {layer_number}/{precision}: missing intermediate stages {missing}; "
