@@ -279,6 +279,11 @@ def test_d2_gdr_fixed_inputs_native_vs_pytorch(d123_data, runtime):
                 fp32_internal[name],
                 bf16_internal[name],
             )
+            if not torch.equal(fp32_internal[name], bf16_internal[name]):
+                raise AssertionError(
+                    f"D2 layer {layer_number}: PyTorch BF16 wrapper changed "
+                    f"the FP32 internal value at {name}"
+                )
 
         _print_tensor_pair(
             f"D2/layer={layer_number}/output_rounding_only",
@@ -303,6 +308,12 @@ def test_d2_gdr_fixed_inputs_native_vs_pytorch(d123_data, runtime):
 
         if bf16_output.dtype != BF16:
             raise AssertionError(f"D2 BF16 reference output dtype is {bf16_output.dtype}")
+        if not torch.equal(fp32_state, bf16_state):
+            raise AssertionError(
+                f"D2 layer {layer_number}: FP32/BF16 PyTorch wrapper states differ"
+            )
+        if native_output.dtype != BF16:
+            raise AssertionError(f"D2 native output dtype is {native_output.dtype}")
         if fp32_state.dtype != torch.float32 or bf16_state.dtype != torch.float32:
             raise AssertionError("D2 PyTorch recurrent states must remain FP32")
         if native_state.dtype != torch.float32:
