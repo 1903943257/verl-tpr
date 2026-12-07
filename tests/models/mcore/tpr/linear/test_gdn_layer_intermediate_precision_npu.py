@@ -77,7 +77,7 @@ def _install_method(obj, name: str, wrapper, restorers: list):
     previous = obj.__dict__.get(name)
     original = getattr(obj, name)
     setattr(obj, name, MethodType(wrapper, obj))
-    restorers.append((obj, name, existed, previous))
+    restorers.append(("method", obj, name, existed, previous))
 
 
 @contextmanager
@@ -182,11 +182,11 @@ def _capture_layer_intermediates(layer, records: dict):
 
             replacement = TraceBDAFactory(original)
             setattr(layer, attr, replacement)
-            restorers.append((layer, attr, True, original))
+            restorers.append(("module", layer, attr, original))
         else:
             replacement = wrap_callable(original)
             object.__setattr__(layer, attr, replacement)
-            restorers.append((layer, attr, False, original))
+            restorers.append(("plain", layer, attr, original))
 
     install_bda_factory("self_attn_bda", "attention_residual")
     install_bda_factory("mlp_bda", "mlp_residual")
@@ -208,11 +208,19 @@ def _capture_layer_intermediates(layer, records: dict):
     finally:
         for handle in handles:
             handle.remove()
-        for obj, name, existed, previous in reversed(restorers):
-            if existed:
-                setattr(obj, name, previous)
+        for item in reversed(restorers):
+            if item[0] == "method":
+                _, obj, name, existed, previous = item
+                if existed:
+                    setattr(obj, name, previous)
+                else:
+                    delattr(obj, name)
+            elif item[0] == "module":
+                _, obj, name, original = item
+                setattr(obj, name, original)
             else:
-                delattr(obj, name)
+                _, obj, name, original = item
+                object.__setattr__(obj, name, original)
 
 
 @contextmanager
