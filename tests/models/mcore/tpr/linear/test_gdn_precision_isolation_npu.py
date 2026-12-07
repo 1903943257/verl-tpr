@@ -403,6 +403,11 @@ def test_d3_swiglu_fixed_fc1_output(d123_data):
             fc1_output.detach().float().cpu(),
             common_fp32.detach().float().cpu(),
         )
+        _print_tensor_pair(
+            f"D3/layer={layer_number}/activation_effect_of_fc1_rounding",
+            fp32_natural["swiglu_output"].detach().float().cpu(),
+            fp32_common["swiglu_output"].detach().float().cpu(),
+        )
         for name in fp32_common:
             _print_tensor_pair(
                 f"D3/layer={layer_number}/fixed_input/{name}",
