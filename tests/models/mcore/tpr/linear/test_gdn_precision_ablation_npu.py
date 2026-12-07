@@ -19,9 +19,7 @@ from torch.nn.utils import parametrize
 from verl.utils.device import is_torch_npu_available
 
 from . import _gdn_npu_test_utils as utils
-from .test_gdn_deep_stateful_diagnostics_npu import (
-    LAYERS if False else _model,  # keep the model factory from the shared diagnostics
-)
+from .test_gdn_deep_stateful_diagnostics_npu import _model
 from .test_gdn_deep_stateful_diagnostics_npu import (
     _FocusedTrace,
     _forward,
@@ -447,10 +445,12 @@ def test_24_layer_gdn_precision_ablation(runtime, variant):
         runtime, fp32_residual_connection=residual_mode
     )
     tokens = _make_tokens()
-    scope = None
-
     try:
-        with _fp32_residual_boundary_scope(model, interval) if residual_mode else _null_scope():
+        residual_scope = (
+            _fp32_residual_boundary_scope(model, interval)
+            if residual_mode else _null_scope()
+        )
+        with residual_scope:
             if variant == "p1_master_grad":
                 _install_fp32_master_decoder_parameters(model)
             elif variant == "p3_gdn_scalars":
