@@ -143,29 +143,53 @@ def _capture_layer_intermediates(layer, records: dict):
     original_gated_norm = gdn._apply_gated_norm
     _install_method(gdn, "_apply_gated_norm", gated_norm, restorers)
 
-    def attention_bda(self, branch_with_bias, residual, *args, **kwargs):
-        _record_tree(records, "attention_residual.branch", branch_with_bias)
-        _record_tree(records, "attention_residual.residual", residual)
-        output = original_attention_bda(
-            branch_with_bias, residual, *args, **kwargs
-        )
-        _record_tree(records, "attention_residual.output", output)
-        return output
+    def install_bda_factory(attr: str, label: str):
+        original = getattr(layer, attr)
+        is_module = isinstance(original, nn.Module)
 
-    original_attention_bda = layer._apply_self_attn_bda_step
-    _install_method(
-        layer, "_apply_self_attn_bda_step", attention_bda, restorers
-    )
+        def wrap_callable(factory):
+            def wrapped_factory(training, fused):
+                apply_bda = factory(training, fused)
 
-    def mlp_bda(self, branch_with_bias, residual, *args, **kwargs):
-        _record_tree(records, "mlp_residual.branch", branch_with_bias)
-        _record_tree(records, "mlp_residual.residual", residual)
-        output = original_mlp_bda(branch_with_bias, residual, *args, **kwargs)
-        _record_tree(records, "mlp_residual.output", output)
-        return output
+                def apply(branch_with_bias, residual, probability):
+                    _record_tree(records, f"{label}.branch", branch_with_bias)
+                    _record_tree(records, f"{label}.residual", residual)
+                    output = apply_bda(branch_with_bias, residual, probability)
+                    _record_tree(records, f"{label}.output", output)
+                    return output
 
-    original_mlp_bda = layer._apply_mlp_bda_step
-    _install_method(layer, "_apply_mlp_bda_step", mlp_bda, restorers)
+                return apply
+
+            return wrapped_factory
+
+        if is_module:
+            class TraceBDAFactory(nn.Module):
+                def __init__(self, original_factory):
+                    super().__init__()
+                    self.original_factory = original_factory
+
+                def forward(self, training, fused):
+                    apply_bda = self.original_factory(training, fused)
+
+                    def apply(branch_with_bias, residual, probability):
+                        _record_tree(records, f"{label}.branch", branch_with_bias)
+                        _record_tree(records, f"{label}.residual", residual)
+                        output = apply_bda(branch_with_bias, residual, probability)
+                        _record_tree(records, f"{label}.output", output)
+                        return output
+
+                    return apply
+
+            replacement = TraceBDAFactory(original)
+            setattr(layer, attr, replacement)
+            restorers.append((layer, attr, True, original))
+        else:
+            replacement = wrap_callable(original)
+            object.__setattr__(layer, attr, replacement)
+            restorers.append((layer, attr, False, original))
+
+    install_bda_factory("self_attn_bda", "attention_residual")
+    install_bda_factory("mlp_bda", "mlp_residual")
 
     # linear_fc2 receives the post-activation tensor, so this records the
     # actual activation output even when the activation is fused/function-based.
