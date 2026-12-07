@@ -263,8 +263,16 @@ def _torch_gated_delta_rule_fp32(
     g_h = g_h.reshape(batch, heads, chunks, chunk_size)
 
     # G_i = sum_{j<=i} g_j. Decay[i,j] = exp(G_i-G_j), lower triangular.
+    # IMPORTANT: mask the exponent BEFORE exp. Computing exp() for the
+    # mathematically-unused upper triangle can overflow (G_i-G_j >> 0);
+    # applying tril() afterwards leaves Inf in the backward graph and causes
+    # 0 * Inf -> NaN gradients for alpha/A_log/dt_bias.
     g_cum = g_h.cumsum(dim=-1)
-    decay = torch.exp(g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)).tril()
+    delta = g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)
+    lower = torch.ones(
+        chunk_size, chunk_size, device=query.device, dtype=torch.bool
+    ).tril()
+    decay = torch.exp(delta.masked_fill(~lower, float("-inf")))
 
     k_beta = k * beta_h.unsqueeze(-1)
     strict_lower = torch.tril(
