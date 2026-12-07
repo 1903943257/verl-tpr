@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import gc
-from contextlib import ExitStack
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from . import _gdn_npu_test_utils as utils
 from .test_gdn_deep_stateful_diagnostics_npu import (
@@ -140,48 +141,443 @@ def _precision_report(label, full, split):
             {n: p for n, p in split["params"].items() if n.startswith(prefix)})
 
 
+def _torch_causal_conv1d_fp32(
+    x, weight, bias, *, activation, initial_state, output_final_state=True
+):
+    """Differentiable FP32 causal depthwise Conv1d using ordinary PyTorch ops.
+
+    x: [B,T,C], weight: [W,C], initial_state/final_state: [B,C,W].
+    The state stores the last W raw inputs; the first W-1 are the causal
+    history used by the next segment.
+    """
+    if x.dtype != torch.float32 or weight.dtype != torch.float32:
+        raise TypeError(f"FP32 Conv reference received x={x.dtype}, weight={weight.dtype}")
+    batch, length, channels = x.shape
+    width = weight.shape[0]
+    if weight.shape[1] != channels:
+        raise ValueError(f"Conv weight shape {tuple(weight.shape)} incompatible with x={tuple(x.shape)}")
+    if bias is not None and bias.dtype != torch.float32:
+        raise TypeError(f"FP32 Conv reference received bias={bias.dtype}")
+    if initial_state is None:
+        history = torch.zeros(
+            batch, channels, width, device=x.device, dtype=torch.float32
+        )
+    else:
+        if initial_state.dtype != torch.float32:
+            raise TypeError(f"FP32 Conv reference received state={initial_state.dtype}")
+        if tuple(initial_state.shape) != (batch, channels, width):
+            raise ValueError(
+                f"Conv state shape {tuple(initial_state.shape)} != {(batch, channels, width)}"
+            )
+        history = initial_state
+
+    # Cross-correlation over [last W-1 history tokens, current segment].
+    prefix = history[:, :, 1:].transpose(1, 2)
+    joined = torch.cat((prefix, x), dim=1)
+    conv_weight = weight.transpose(0, 1).contiguous().unsqueeze(1)
+    output = F.conv1d(
+        joined.transpose(1, 2).contiguous(),
+        conv_weight,
+        bias=bias,
+        stride=1,
+        padding=0,
+        groups=channels,
+    )
+    if activation in ("silu", "swish"):
+        output = F.silu(output)
+    elif activation not in (None, "none"):
+        raise ValueError(f"Unsupported causal-conv activation {activation!r}")
+    output = output.transpose(1, 2).contiguous()
+
+    final_state = torch.cat((history.transpose(1, 2), x), dim=1)[:, -width:]
+    final_state = final_state.transpose(1, 2).contiguous()
+    return output, final_state if output_final_state else None
+
+
+def _torch_gated_delta_rule_fp32(
+    query, key, value, *, g, beta, initial_state, output_final_state=True, chunk_size=64
+):
+    """Pure PyTorch FP32 chunked Gated Delta Rule.
+
+    Inputs follow MindSpeed's TPR seam: q/k are already L2-normalized by
+    GatedDeltaNet._prepare_qkv_for_gated_delta_rule; no second normalization
+    is applied here. Layouts are q/k [B,T,H,K], v [B,T,H,V],
+    g/beta [B,T,H], recurrent state [B,H,K,V].
+
+    The chunk-local lower-triangular inverse is evaluated as a finite
+    geometric series. Its strictly-lower matrix is nilpotent, so 6 batched
+    matmuls compute the 64x64 inverse without Triton or NPU linalg APIs.
+    """
+    tensors = (query, key, value, g, beta)
+    if any(t.dtype != torch.float32 for t in tensors):
+        raise TypeError(
+            "FP32 GDR reference requires FP32 q/k/v/g/beta, got "
+            f"{tuple(str(t.dtype) for t in tensors)}"
+        )
+    if chunk_size <= 0 or chunk_size & (chunk_size - 1):
+        raise ValueError("chunk_size must be a positive power of two")
+
+    batch, length, heads, key_dim = query.shape
+    value_dim = value.shape[-1]
+    expected = (batch, length, heads)
+    if key.shape != query.shape or value.shape[:3] != expected:
+        raise ValueError("incompatible q/k/v shapes in FP32 GDR reference")
+    if tuple(g.shape) != expected or tuple(beta.shape) != expected:
+        raise ValueError("g/beta must have shape [B,T,H]")
+    if initial_state is None:
+        state = torch.zeros(
+            batch, heads, key_dim, value_dim,
+            device=query.device, dtype=torch.float32,
+        )
+    else:
+        if initial_state.dtype != torch.float32:
+            raise TypeError(f"FP32 GDR reference received state={initial_state.dtype}")
+        if tuple(initial_state.shape) != (batch, heads, key_dim, value_dim):
+            raise ValueError(
+                f"GDR state shape {tuple(initial_state.shape)} != "
+                f"{(batch, heads, key_dim, value_dim)}"
+            )
+        state = initial_state
+
+    # [B,H,T,D]; the kernel's default scale is 1/sqrt(K).
+    q = query.transpose(1, 2).contiguous() * (key_dim ** -0.5)
+    k = key.transpose(1, 2).contiguous()
+    v = value.transpose(1, 2).contiguous()
+    beta_h = beta.transpose(1, 2).contiguous()
+    g_h = g.transpose(1, 2).contiguous()
+
+    pad = (chunk_size - length % chunk_size) % chunk_size
+    if pad:
+        q = F.pad(q, (0, 0, 0, pad))
+        k = F.pad(k, (0, 0, 0, pad))
+        v = F.pad(v, (0, 0, 0, pad))
+        beta_h = F.pad(beta_h, (0, pad))
+        g_h = F.pad(g_h, (0, pad))
+
+    total_length = q.shape[2]
+    chunks = total_length // chunk_size
+    q = q.reshape(batch, heads, chunks, chunk_size, key_dim)
+    k = k.reshape(batch, heads, chunks, chunk_size, key_dim)
+    v = v.reshape(batch, heads, chunks, chunk_size, value_dim)
+    beta_h = beta_h.reshape(batch, heads, chunks, chunk_size)
+    g_h = g_h.reshape(batch, heads, chunks, chunk_size)
+
+    # G_i = sum_{j<=i} g_j. Decay[i,j] = exp(G_i-G_j), lower triangular.
+    g_cum = g_h.cumsum(dim=-1)
+    decay = torch.exp(g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)).tril()
+
+    k_beta = k * beta_h.unsqueeze(-1)
+    strict_lower = torch.tril(
+        torch.ones(chunk_size, chunk_size, device=query.device, dtype=torch.bool),
+        diagonal=-1,
+    )
+    interaction = (k_beta @ k.transpose(-1, -2)) * decay
+    interaction = interaction.masked_fill(~strict_lower, 0.0)
+
+    # (I + interaction)^-1 = I - interaction + interaction^2 - ...
+    # interaction is strictly lower triangular, hence interaction**chunk_size=0.
+    identity = torch.eye(chunk_size, device=query.device, dtype=torch.float32)
+    inverse = identity.expand(batch, heads, chunks, chunk_size, chunk_size).clone()
+    power = -interaction
+    for _ in range(chunk_size.bit_length() - 1):
+        inverse = inverse + power @ inverse
+        power = power @ power
+
+    v_beta = v * beta_h.unsqueeze(-1)
+    transformed_v = inverse @ v_beta
+    transformed_k = inverse @ (k_beta * g_cum.exp().unsqueeze(-1))
+    strict_upper = torch.triu(
+        torch.ones(chunk_size, chunk_size, device=query.device, dtype=torch.bool),
+        diagonal=1,
+    )
+
+    outputs = []
+    for chunk_index in range(chunks):
+        q_i = q[:, :, chunk_index]
+        k_i = k[:, :, chunk_index]
+        v_i = transformed_v[:, :, chunk_index]
+        g_i = g_cum[:, :, chunk_index]
+        decay_i = decay[:, :, chunk_index]
+
+        intra = (q_i @ k_i.transpose(-1, -2)) * decay_i
+        intra = intra.masked_fill(strict_upper, 0.0)
+        v_from_state = transformed_k[:, :, chunk_index] @ state
+        v_new = v_i - v_from_state
+        output_from_state = (q_i * g_i.exp().unsqueeze(-1)) @ state
+        outputs.append(output_from_state + intra @ v_new)
+
+        last_decay = g_i[:, :, -1]
+        state = (
+            state * last_decay.exp().unsqueeze(-1).unsqueeze(-1)
+            + (
+                k_i * (last_decay.unsqueeze(-1) - g_i).exp().unsqueeze(-1)
+            ).transpose(-1, -2) @ v_new
+        )
+
+    output = torch.cat(outputs, dim=2)[:, :, :length]
+    output = output.transpose(1, 2).contiguous()
+    return output, state if output_final_state else None
+
+
+@contextmanager
+def _use_pytorch_fp32_gdn_primitives():
+    """Replace only the two TPR primitive seams; leave the model unchanged."""
+    import verl.experimental.tpr.gdn.model as seam
+
+    records = {"conv": [], "gdr": []}
+
+    def conv(x, weight, bias, *, activation, initial_state, output_final_state=True):
+        output, state = _torch_causal_conv1d_fp32(
+            x, weight, bias,
+            activation=activation,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+        )
+        dtypes = tuple(
+            str(t.dtype) for t in (x, weight, bias, initial_state, output, state)
+            if t is not None
+        )
+        records["conv"].append(dtypes)
+        return output, state
+
+    def gdr(query, key, value, *, g, beta, initial_state, output_final_state=True):
+        output, state = _torch_gated_delta_rule_fp32(
+            query, key, value,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            chunk_size=64,
+        )
+        dtypes = tuple(
+            str(t.dtype) for t in (query, key, value, g, beta, initial_state, output, state)
+            if t is not None
+        )
+        records["gdr"].append(dtypes)
+        return output, state
+
+    with patch.object(seam, "_stage1_causal_conv1d", conv), patch.object(
+        seam, "_stage1_gated_delta_rule", gdr
+    ):
+        yield records
+
+
+def _torch_precision_run(model, tokens, mode, full_dy=None):
+    trace = _FocusedTrace(model, LAYERS)
+    try:
+        with _use_pytorch_fp32_gdn_primitives() as records:
+            logits, tags, _, _ = _forward(model, tokens, mode, trace)
+            dy = _logit_dy(logits, tokens) if full_dy is None else full_dy.to(
+                device=logits.device, dtype=torch.float32
+            )
+            named = [
+                (name, param) for name, param in _named_parameters(model)
+                if name.startswith("decoder.layers.")
+            ]
+
+            targets = {}
+            for layer in LAYERS:
+                for tag in tags:
+                    x, y = trace.records[(tag, layer, "block")]
+                    targets[id(x)] = x
+                    targets[id(y)] = y
+            target_values = tuple(targets.values())
+            gradients = torch.autograd.grad(
+                logits,
+                (*target_values, *(param for _, param in named)),
+                grad_outputs=dy,
+                allow_unused=False,
+            )
+            by_id = dict(zip(targets.keys(), gradients[:len(target_values)], strict=True))
+
+            snapshot = {}
+            for layer in LAYERS:
+                pairs = [trace.records[(tag, layer, "block")] for tag in tags]
+                xs = [pair[0] for pair in pairs]
+                ys = [pair[1] for pair in pairs]
+                cat = lambda values: values[0] if len(values) == 1 else torch.cat(values, dim=0)
+                snapshot[(layer, "x")] = _cpu(cat(xs))
+                snapshot[(layer, "y")] = _cpu(cat(ys))
+                snapshot[(layer, "dx")] = _cpu(cat([by_id[id(t)] for t in xs]))
+                snapshot[(layer, "dy")] = _cpu(cat([by_id[id(t)] for t in ys]))
+
+            expected_calls = len(tags) * len(LAYERS)
+            for kind in ("conv", "gdr"):
+                if len(records[kind]) != expected_calls:
+                    raise AssertionError(
+                        f"FP32 {kind} calls={len(records[kind])}, expected={expected_calls}"
+                    )
+                if any(set(dtypes) != {"torch.float32"} for dtypes in records[kind]):
+                    raise AssertionError(f"non-FP32 tensor reached PyTorch {kind}: {records[kind]}")
+
+            if logits.dtype != torch.float32 or dy.dtype != torch.float32:
+                raise AssertionError(f"FP32 logits/dY expected, got {logits.dtype}/{dy.dtype}")
+            if any(param.dtype != torch.float32 for _, param in named):
+                raise AssertionError("decoder parameters are not all FP32")
+
+            print(
+                f"PYTORCH_FP32_CORE mode={mode} conv_calls={len(records['conv'])} "
+                f"gdr_calls={len(records['gdr'])} all_primitive_tensors=float32 "
+                f"logits={logits.dtype} dY={dy.dtype}",
+                flush=True,
+            )
+            return {
+                "logits": _cpu(logits),
+                "dy": _cpu(dy),
+                "trace": snapshot,
+                "params": _grad_map(named, gradients[len(target_values):], f"pytorch_fp32/{mode}"),
+            }
+    finally:
+        trace.close()
+
+
+def _relative_l2(reference, actual):
+    reference = reference.detach().float()
+    actual = actual.detach().float()
+    return float(
+        (actual - reference).norm().item() / max(reference.norm().item(), 1e-24)
+    )
+
+
+def _check_pytorch_primitives_against_bf16_ops(runtime):
+    """Sanity-check the PyTorch equations against the supported BF16 kernels."""
+    from mindspeed_ops.api.triton.convolution import causal_conv1d
+    from mindspeed_ops.api.triton.chunk_gated_delta_rule import chunk_gated_delta_rule
+
+    device = runtime.device
+    bf16 = torch.bfloat16
+    torch.manual_seed(360426)
+
+    # Causal Conv: same raw-input state convention and [W,C] primitive weight.
+    x = torch.randn(1, 64, 32, device=device, dtype=bf16) * 0.1
+    weight = torch.randn(4, 32, device=device, dtype=bf16) * 0.1
+    initial_conv = torch.randn(1, 32, 4, device=device, dtype=bf16) * 0.1
+    native_y, native_state = causal_conv1d(
+        x, weight, bias=None, initial_state=initial_conv,
+        activation="silu", output_final_state=True,
+    )
+    torch_y, torch_state = _torch_causal_conv1d_fp32(
+        x.float(), weight.float(), None,
+        activation="silu", initial_state=initial_conv.float(),
+        output_final_state=True,
+    )
+    conv_output_error = _relative_l2(native_y, torch_y.to(native_y.dtype))
+    conv_state_error = _relative_l2(native_state, torch_state.to(native_state.dtype))
+    _print_tensor_pair(
+        "PYTORCH_REFERENCE_CHECK/conv_output",
+        native_y.float(), torch_y.to(native_y.dtype).float(),
+    )
+    _print_tensor_pair(
+        "PYTORCH_REFERENCE_CHECK/conv_final_state",
+        native_state.float(), torch_state.to(native_state.dtype).float(),
+    )
+    if max(conv_output_error, conv_state_error) > 2e-2:
+        raise AssertionError(
+            f"PyTorch causal-conv reference mismatch: output={conv_output_error:.4e}, "
+            f"state={conv_state_error:.4e}"
+        )
+
+    # GDR: provide already-normalized q/k, matching the TPR GDN preparation path.
+    q = F.normalize(torch.randn(1, 64, 16, 128, device=device), dim=-1).to(bf16)
+    k = F.normalize(torch.randn(1, 64, 16, 128, device=device), dim=-1).to(bf16)
+    v = (torch.randn(1, 64, 16, 128, device=device) * 0.05).to(bf16)
+    g = -torch.rand(1, 64, 16, device=device, dtype=torch.float32) * 0.05
+    beta = torch.rand(1, 64, 16, device=device, dtype=torch.float32)
+    initial_recurrent = torch.randn(
+        1, 16, 128, 128, device=device, dtype=torch.float32
+    ) * 0.01
+    native_o, native_state = chunk_gated_delta_rule(
+        q=q, k=k, v=v, g=g, beta=beta,
+        initial_state=initial_recurrent,
+        output_final_state=True,
+        chunk_size=64,
+        head_first=False,
+        use_qk_l2norm_in_kernel=False,
+    )
+    torch_o, torch_state = _torch_gated_delta_rule_fp32(
+        q.float(), k.float(), v.float(),
+        g=g, beta=beta, initial_state=initial_recurrent,
+        output_final_state=True, chunk_size=64,
+    )
+    gdr_output_error = _relative_l2(native_o, torch_o.to(native_o.dtype))
+    gdr_state_error = _relative_l2(native_state, torch_state.to(native_state.dtype))
+    _print_tensor_pair(
+        "PYTORCH_REFERENCE_CHECK/gdr_output",
+        native_o.float(), torch_o.to(native_o.dtype).float(),
+    )
+    _print_tensor_pair(
+        "PYTORCH_REFERENCE_CHECK/gdr_final_state",
+        native_state.float(), torch_state.to(native_state.dtype).float(),
+    )
+    if max(gdr_output_error, gdr_state_error) > 2e-2:
+        raise AssertionError(
+            f"PyTorch GDR reference mismatch: output={gdr_output_error:.4e}, "
+            f"state={gdr_state_error:.4e}"
+        )
+    print(
+        "PYTORCH_REFERENCE_PRIMITIVES_CHECK_COMPLETE "
+        f"conv_output={conv_output_error:.4e} conv_state={conv_state_error:.4e} "
+        f"gdr_output={gdr_output_error:.4e} gdr_state={gdr_state_error:.4e}",
+        flush=True,
+    )
+
+
 def _build_fp32(runtime):
     original = utils.qwen35_config
+
     def config(**kwargs):
-        c = original(**kwargs)
-        c.bf16 = False
-        c.fp16 = False
-        c.params_dtype = torch.float32
-        c.pipeline_dtype = torch.float32
-        c.autocast_dtype = torch.float32
-        c.enable_autocast = False
-        return c
-    with patch.object(utils, "DTYPE", torch.float32), patch.object(utils, "qwen35_config", config):
+        cfg = original(**kwargs)
+        cfg.bf16 = False
+        cfg.fp16 = False
+        cfg.params_dtype = torch.float32
+        cfg.pipeline_dtype = torch.float32
+        cfg.autocast_dtype = torch.float32
+        cfg.enable_autocast = False
+        return cfg
+
+    with patch.object(utils, "DTYPE", torch.float32), patch.object(
+        utils, "qwen35_config", config
+    ):
         return _model(runtime, 24)
 
 
-def test_24_layer_gdn_precision_control(runtime):
+def test_24_layer_gdn_pytorch_fp32_reference(runtime):
+    """24-layer Full/Split comparison with all GDN primitives in PyTorch FP32."""
+    _check_pytorch_primitives_against_bf16_ops(runtime)
     tokens = _make_tokens()
-    model = _model(runtime, 24)
-    # Preserve exact BF16-initialized values for the FP32 model.
+
+    # Reuse exactly the BF16-initialized values, then promote those values to FP32.
+    bf16_model = _model(runtime, 24)
     import copy
-    weights = {n: _cpu(t) if isinstance(t, torch.Tensor) else copy.deepcopy(t)
-               for n, t in model.state_dict().items()}
-    full = _precision_run(model, tokens, "full")
-    shared_dy = full["dy"].float()
-    split = _precision_run(model, tokens, "split", shared_dy)
-    _precision_report("PRECISION/BF16", full, split)
-    del full, split, model
+    weights = {
+        name: _cpu(value) if isinstance(value, torch.Tensor) else copy.deepcopy(value)
+        for name, value in bf16_model.state_dict().items()
+    }
+    del bf16_model
     gc.collect()
     torch.npu.empty_cache()
 
-    # Full-path FP32 is an explicit capability probe: unsupported kernels must
-    # fail visibly, not silently fall back to BF16 or report a false PASS.
     model = _build_fp32(runtime)
     model.load_state_dict(weights, strict=True)
-    for name, p in model.named_parameters():
-        assert p.dtype == torch.float32, (name, p.dtype)
+    for name, param in model.named_parameters():
+        if param.dtype != torch.float32:
+            raise AssertionError(f"{name} has dtype {param.dtype}, expected FP32")
     for name, value in model.state_dict().items():
         if isinstance(value, torch.Tensor):
-            assert torch.equal(value.detach().cpu(), weights[name].to(value.dtype)), name
+            expected = weights[name].to(dtype=value.dtype)
+            if not torch.equal(value.detach().cpu(), expected):
+                raise AssertionError(f"FP32 weight promotion changed the stored value: {name}")
     del weights
-    full = _precision_run(model, tokens, "full", shared_dy)
-    split = _precision_run(model, tokens, "split", shared_dy)
-    _precision_report("PRECISION/FP32_REQUESTED", full, split)
-    assert full["core_fp32"] and split["core_fp32"], "FP32 request did not reach Conv/GDR tensor interfaces"
-    print("GDN_PRECISION_CONTROL_COMPLETE fp32_core_interfaces=true; internal kernel accumulation not certified", flush=True)
+
+    print(
+        "===== 24-LAYER GDN PYTORCH FP32 REFERENCE: FULL vs SPLIT =====",
+        flush=True,
+    )
+    full = _torch_precision_run(model, tokens, "full")
+    split = _torch_precision_run(model, tokens, "split", full["dy"])
+    _precision_report("PRECISION/PYTORCH_FP32", full, split)
+    print(
+        "GDN_PYTORCH_FP32_REFERENCE_COMPLETE "
+        "conv=PyTorch-FP32 gdr=PyTorch-FP32 model=FP32 weights=BF16-initialized",
+        flush=True,
+    )
