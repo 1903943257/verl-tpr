@@ -135,16 +135,67 @@ def _install_fp32_gdn_scalars(model) -> None:
     )
 
 
+def _fp32_residual_bda_factory(training, fused):
+    """Unfused FP32 Bias-Dropout-Add used only by the precision diagnostic."""
+    def apply(x_with_bias, residual, probability):
+        branch, bias = x_with_bias
+        branch = branch.float()
+        if bias is not None:
+            branch = branch + bias.float()
+        if probability:
+            branch = F.dropout(branch, p=probability, training=training)
+        return residual.float() + branch
+
+    return apply
+
+
+class _FP32ResidualBDAFactory(nn.Module):
+    """Module wrapper for specs whose BDA factory is registered as a child module."""
+
+    def forward(self, training, fused):
+        return _fp32_residual_bda_factory(training, fused)
+
+
 @contextmanager
 def _fp32_residual_boundary_scope(model, interval: int):
-    """P2: FP32 residual inside blocks; optionally round the stream every N layers."""
+    """P2: make both residual adds FP32, then optionally round every N layers.
+
+    Do not rely on the installed Megatron BDA implementation to preserve
+    residual dtype: some MindSpeed/Megatron versions fuse/cast the add back
+    to the branch dtype. This diagnostic explicitly replaces only the two
+    BDA factories on each layer. Model parameters and branch computations
+    remain BF16. Test dropout is zero, as asserted by the shared model helper.
+    """
     if interval not in (4, 8, 24):
         raise ValueError(f"unsupported residual interval: {interval}")
+    if not getattr(model.config, "fp32_residual_connection", False):
+        raise AssertionError("P2 requires config.fp32_residual_connection=True")
+    if model.config.hidden_dropout != 0 or model.config.attention_dropout != 0:
+        raise AssertionError("P2 FP32 BDA diagnostic assumes zero dropout")
+
     handles = []
+    originals = []
     boundaries = [
         number for number in range(1, len(model.decoder.layers) + 1)
         if number < len(model.decoder.layers) and number % interval == 0
     ]
+
+    for number, layer in enumerate(model.decoder.layers, start=1):
+        if not getattr(layer.config, "fp32_residual_connection", False):
+            raise AssertionError(
+                f"P2 layer {number} did not receive fp32_residual_connection=True"
+            )
+        for attr in ("self_attn_bda", "mlp_bda"):
+            original = getattr(layer, attr)
+            if isinstance(original, nn.Module):
+                replacement = _FP32ResidualBDAFactory()
+                setattr(layer, attr, replacement)
+                restore_kind = "module"
+            else:
+                replacement = _fp32_residual_bda_factory
+                object.__setattr__(layer, attr, replacement)
+                restore_kind = "plain"
+            originals.append((layer, attr, original, restore_kind))
 
     def cast_layer_output(module, args, kwargs, output):
         if not isinstance(output, tuple) or not output or not isinstance(output[0], torch.Tensor):
@@ -161,13 +212,18 @@ def _fp32_residual_boundary_scope(model, interval: int):
             )
         print(
             f"P2_FP32_RESIDUAL interval={interval} "
-            f"round_back_to_bf16_after_layers={boundaries}",
+            f"bda_fp32=True round_back_to_bf16_after_layers={boundaries}",
             flush=True,
         )
         yield
     finally:
         for handle in handles:
             handle.remove()
+        for layer, attr, original, restore_kind in reversed(originals):
+            if restore_kind == "module":
+                setattr(layer, attr, original)
+            else:
+                object.__setattr__(layer, attr, original)
 
 
 @contextmanager
