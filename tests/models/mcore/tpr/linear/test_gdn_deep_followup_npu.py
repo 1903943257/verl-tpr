@@ -142,7 +142,7 @@ def _precision_report(label, full, split):
 
 
 def _torch_causal_conv1d_fp32(
-    x, weight, bias, *, activation, initial_state, output_final_state=True
+    x, weight, bias, *, activation, initial_state, output_final_state=True, trace=None
 ):
     """Differentiable FP32 causal depthwise Conv1d using ordinary PyTorch ops.
 
@@ -175,6 +175,9 @@ def _torch_causal_conv1d_fp32(
     prefix = history[:, :, 1:].transpose(1, 2)
     joined = torch.cat((prefix, x), dim=1)
     conv_weight = weight.transpose(0, 1).contiguous().unsqueeze(1)
+    if trace is not None:
+        trace("joined_input", joined)
+        trace("weight", conv_weight)
     output = F.conv1d(
         joined.transpose(1, 2).contiguous(),
         conv_weight,
@@ -183,19 +186,26 @@ def _torch_causal_conv1d_fp32(
         padding=0,
         groups=channels,
     )
+    if trace is not None:
+        trace("pre_activation", output)
     if activation in ("silu", "swish"):
         output = F.silu(output)
     elif activation not in (None, "none"):
         raise ValueError(f"Unsupported causal-conv activation {activation!r}")
     output = output.transpose(1, 2).contiguous()
+    if trace is not None:
+        trace("activation_output", output)
 
     final_state = torch.cat((history.transpose(1, 2), x), dim=1)[:, -width:]
     final_state = final_state.transpose(1, 2).contiguous()
+    if trace is not None:
+        trace("final_state", final_state)
     return output, final_state if output_final_state else None
 
 
 def _torch_gated_delta_rule_fp32(
-    query, key, value, *, g, beta, initial_state, output_final_state=True, chunk_size=64
+    query, key, value, *, g, beta, initial_state, output_final_state=True,
+    chunk_size=64, trace=None,
 ):
     """Pure PyTorch FP32 chunked Gated Delta Rule.
 
@@ -245,6 +255,10 @@ def _torch_gated_delta_rule_fp32(
     v = value.transpose(1, 2).contiguous()
     beta_h = beta.transpose(1, 2).contiguous()
     g_h = g.transpose(1, 2).contiguous()
+    if trace is not None:
+        for name, tensor in (("q_scaled", q), ("k", k), ("v", v),
+                             ("beta", beta_h), ("g", g_h)):
+            trace(name, tensor)
 
     pad = (chunk_size - length % chunk_size) % chunk_size
     if pad:
@@ -273,6 +287,9 @@ def _torch_gated_delta_rule_fp32(
         chunk_size, chunk_size, device=query.device, dtype=torch.bool
     ).tril()
     decay = torch.exp(delta.masked_fill(~lower, float("-inf")))
+    if trace is not None:
+        trace("g_cumulative", g_cum)
+        trace("decay", decay)
 
     k_beta = k * beta_h.unsqueeze(-1)
     strict_lower = torch.tril(
@@ -281,6 +298,9 @@ def _torch_gated_delta_rule_fp32(
     )
     interaction = (k_beta @ k.transpose(-1, -2)) * decay
     interaction = interaction.masked_fill(~strict_lower, 0.0)
+    if trace is not None:
+        trace("k_beta", k_beta)
+        trace("interaction", interaction)
 
     # (I + interaction)^-1 = I - interaction + interaction^2 - ...
     # interaction is strictly lower triangular, hence interaction**chunk_size=0.
@@ -290,10 +310,16 @@ def _torch_gated_delta_rule_fp32(
     for _ in range(chunk_size.bit_length() - 1):
         inverse = inverse + power @ inverse
         power = power @ power
+    if trace is not None:
+        trace("triangular_inverse", inverse)
 
     v_beta = v * beta_h.unsqueeze(-1)
     transformed_v = inverse @ v_beta
     transformed_k = inverse @ (k_beta * g_cum.exp().unsqueeze(-1))
+    if trace is not None:
+        trace("v_beta", v_beta)
+        trace("transformed_v", transformed_v)
+        trace("transformed_k", transformed_k)
     strict_upper = torch.triu(
         torch.ones(chunk_size, chunk_size, device=query.device, dtype=torch.bool),
         diagonal=1,
@@ -312,7 +338,18 @@ def _torch_gated_delta_rule_fp32(
         v_from_state = transformed_k[:, :, chunk_index] @ state
         v_new = v_i - v_from_state
         output_from_state = (q_i * g_i.exp().unsqueeze(-1)) @ state
-        outputs.append(output_from_state + intra @ v_new)
+        chunk_output = output_from_state + intra @ v_new
+        outputs.append(chunk_output)
+        if trace is not None:
+            prefix = f"chunk{chunk_index}"
+            for name, tensor in (
+                ("q", q_i), ("k", k_i), ("v_transformed", v_i),
+                ("g_cumulative", g_i), ("decay", decay_i),
+                ("intra", intra), ("v_from_state", v_from_state),
+                ("v_new", v_new), ("output_from_state", output_from_state),
+                ("output", chunk_output),
+            ):
+                trace(f"{prefix}.{name}", tensor)
 
         last_decay = g_i[:, :, -1]
         state = (
@@ -321,9 +358,14 @@ def _torch_gated_delta_rule_fp32(
                 k_i * (last_decay.unsqueeze(-1) - g_i).exp().unsqueeze(-1)
             ).transpose(-1, -2) @ v_new
         )
+        if trace is not None:
+            trace(f"chunk{chunk_index}.state_after", state)
 
     output = torch.cat(outputs, dim=2)[:, :, :length]
     output = output.transpose(1, 2).contiguous()
+    if trace is not None:
+        trace("output", output)
+        trace("final_state", state)
     return output, state if output_final_state else None
 
 
@@ -565,7 +607,7 @@ def _build_fp32(runtime):
 
 
 def _torch_causal_conv1d_bf16(
-    x, weight, bias, *, activation, initial_state, output_final_state=True
+    x, weight, bias, *, activation, initial_state, output_final_state=True, trace=None
 ):
     """BF16-boundary causal Conv reference with FP32 accumulation.
 
@@ -587,6 +629,7 @@ def _torch_causal_conv1d_bf16(
         activation=activation,
         initial_state=None if initial_state is None else initial_state.float(),
         output_final_state=output_final_state,
+        trace=trace,
     )
     return output.to(torch.bfloat16), (
         None if state is None else state.to(torch.bfloat16)
@@ -595,7 +638,7 @@ def _torch_causal_conv1d_bf16(
 
 def _torch_gated_delta_rule_bf16(
     query, key, value, *, g, beta, initial_state,
-    output_final_state=True, chunk_size=64,
+    output_final_state=True, chunk_size=64, trace=None,
 ):
     """BF16 GDR IO with FP32 recurrence/accumulation.
 
@@ -624,6 +667,7 @@ def _torch_gated_delta_rule_bf16(
         initial_state=initial_state,
         output_final_state=output_final_state,
         chunk_size=chunk_size,
+        trace=trace,
     )
     return output.to(query.dtype), state
 
