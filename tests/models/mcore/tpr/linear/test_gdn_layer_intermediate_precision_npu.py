@@ -234,10 +234,11 @@ def _pytorch_gdn_primitives(
         raise ValueError(precision)
 
     def conv(x, weight, bias, *, activation, initial_state, output_final_state=True):
-        _record_tree(records, "gdn.conv.input", x)
-        _record_tree(records, "gdn.conv.weight", weight)
-        _record_tree(records, "gdn.conv.bias", bias)
-        _record_tree(records, "gdn.conv.initial_state", initial_state)
+        if capture_internal:
+            _record_tree(records, "gdn.conv.input", x)
+            _record_tree(records, "gdn.conv.weight", weight)
+            _record_tree(records, "gdn.conv.bias", bias)
+            _record_tree(records, "gdn.conv.initial_state", initial_state)
         primitive_weight = weight.transpose(0, 1).contiguous()
         conv_trace = (
             (lambda name, tensor: _record_tree(
@@ -265,16 +266,18 @@ def _pytorch_gdn_primitives(
                 output_final_state=output_final_state,
                 trace=conv_trace,
             )
-        _record_tree(records, "gdn.conv.output", output)
-        _record_tree(records, "gdn.conv.final_state", state)
+        if capture_internal:
+            _record_tree(records, "gdn.conv.output", output)
+            _record_tree(records, "gdn.conv.final_state", state)
         return output, state
 
     def gdr(query, key, value, *, g, beta, initial_state, output_final_state=True):
-        for name, tensor in (
-            ("query", query), ("key", key), ("value", value),
-            ("g", g), ("beta", beta), ("initial_state", initial_state),
-        ):
-            _record_tree(records, f"gdn.gdr.{name}", tensor)
+        if capture_internal:
+            for name, tensor in (
+                ("query", query), ("key", key), ("value", value),
+                ("g", g), ("beta", beta), ("initial_state", initial_state),
+            ):
+                _record_tree(records, f"gdn.gdr.{name}", tensor)
         gdr_trace = (
             (lambda name, tensor: _record_tree(
                 records, f"gdn.gdr.internal.{name}", tensor
@@ -305,8 +308,9 @@ def _pytorch_gdn_primitives(
                 chunk_size=64,
                 trace=gdr_trace,
             )
-        _record_tree(records, "gdn.gdr.output", output)
-        _record_tree(records, "gdn.gdr.final_state", state)
+        if capture_internal:
+            _record_tree(records, "gdn.gdr.output", output)
+            _record_tree(records, "gdn.gdr.final_state", state)
         return output, state
 
     with patch.object(seam, "_stage1_causal_conv1d", conv), patch.object(
