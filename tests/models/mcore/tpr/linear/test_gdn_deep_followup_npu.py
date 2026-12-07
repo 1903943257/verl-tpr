@@ -348,6 +348,12 @@ def _use_pytorch_fp32_gdn_primitives():
             str(t.dtype) for t in (x, weight, bias, initial_state, output, state)
             if t is not None
         )
+        if output.dtype != torch.bfloat16:
+            raise AssertionError(f"PyTorch BF16 Conv output has dtype {output.dtype}")
+        if output_final_state and (state is None or state.dtype != torch.bfloat16):
+            raise AssertionError(
+                f"PyTorch BF16 Conv final state has dtype {None if state is None else state.dtype}"
+            )
         records["conv"].append(dtypes)
         return output, state
 
@@ -364,6 +370,12 @@ def _use_pytorch_fp32_gdn_primitives():
             str(t.dtype) for t in (query, key, value, g, beta, initial_state, output, state)
             if t is not None
         )
+        if output.dtype != torch.bfloat16:
+            raise AssertionError(f"PyTorch BF16 GDR output has dtype {output.dtype}")
+        if output_final_state and (state is None or state.dtype != torch.float32):
+            raise AssertionError(
+                f"PyTorch BF16 GDR recurrent state has dtype {None if state is None else state.dtype}"
+            )
         records["gdr"].append(dtypes)
         return output, state
 
