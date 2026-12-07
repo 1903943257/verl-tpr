@@ -394,14 +394,37 @@ def _capture_common_inputs(fp32_model, tokens):
         with _pytorch_gdn_primitives("fp32", {}), torch.no_grad():
             _forward(fp32_model, tokens, "full", trace)
         common = {}
+        natural = {}
         for layer_number in SELECTED_LAYERS:
             natural_input = trace.records[("full", layer_number, "block")][0]
+            natural[layer_number] = _cpu(natural_input)
             # Quantize once. FP32 and BF16 local runs then receive exactly the
             # same numeric values; only the compute/rounding path differs.
             common[layer_number] = _cpu(natural_input.to(BF16))
-        return common
+        return common, natural
     finally:
         trace.close()
+
+
+def _assert_selected_weights(model, initial_state, layer_number: int):
+    prefix = f"decoder.layers.{layer_number - 1}."
+    checked = 0
+    for name, parameter in model.named_parameters():
+        if not name.startswith(prefix):
+            continue
+        expected = initial_state[name].to(dtype=parameter.dtype)
+        if not torch.equal(parameter.detach().cpu(), expected):
+            raise AssertionError(
+                f"layer {layer_number} parameter initialization mismatch: {name}"
+            )
+        checked += 1
+    if checked == 0:
+        raise AssertionError(f"no parameters checked for layer {layer_number}")
+    print(
+        f"SINGLE_LAYER_WEIGHTS_EQUAL layer={layer_number} tensors={checked} "
+        f"dtype={next(p.dtype for n,p in model.named_parameters() if n.startswith(prefix))}",
+        flush=True,
+    )
 
 
 def _report_layer_pair(layer_number: int, fp32: dict, bf16: dict):
@@ -467,7 +490,9 @@ def test_gdn_layer1_layer24_intermediate_precision(runtime):
 
     fp32_model = _build_fp32(runtime)
     fp32_model.load_state_dict(weights, strict=True)
-    common_inputs = _capture_common_inputs(fp32_model, tokens)
+    for layer_number in SELECTED_LAYERS:
+        _assert_selected_weights(fp32_model, weights, layer_number)
+    common_inputs, natural_inputs = _capture_common_inputs(fp32_model, tokens)
 
     fp32_records = {}
     for layer_number in SELECTED_LAYERS:
@@ -480,6 +505,8 @@ def test_gdn_layer1_layer24_intermediate_precision(runtime):
 
     bf16_model = _model(runtime, 24)
     bf16_model.load_state_dict(weights, strict=True)
+    for layer_number in SELECTED_LAYERS:
+        _assert_selected_weights(bf16_model, weights, layer_number)
     del weights
     bf16_records = {}
     for layer_number in SELECTED_LAYERS:
@@ -496,6 +523,11 @@ def test_gdn_layer1_layer24_intermediate_precision(runtime):
             f"===== SINGLE-LAYER INTERMEDIATE COMPARISON {label} "
             f"layer={layer_number} input=common_bf16_grid_from_fp32_natural =====",
             flush=True,
+        )
+        _print_tensor_pair(
+            f"SINGLE_LAYER_INPUT_QUANTIZATION/layer={layer_number}",
+            natural_inputs[layer_number],
+            common_inputs[layer_number].float(),
         )
         _report_layer_pair(
             layer_number,
