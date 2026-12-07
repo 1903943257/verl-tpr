@@ -175,15 +175,63 @@ def _fp32_residual_boundary_scope(model, interval: int):
 
     handles = []
     originals = []
+    norm_records = []
     boundaries = [
         number for number in range(1, len(model.decoder.layers) + 1)
         if number < len(model.decoder.layers) and number % interval == 0
     ]
 
+    def cast_norm_branch_input(module, args, kwargs):
+        # Keep the residual stream FP32, but preserve the native BF16 Norm /
+        # projection branch. The residual is captured separately by
+        # _run_input_layernorm/_pre_mlp_layernorm_and_residual before BDA.
+        if args and isinstance(args[0], torch.Tensor):
+            source = args[0]
+            if source.dtype == torch.float32:
+                norm_records.append(("input", str(source.dtype), str(BF16)))
+                return (source.to(BF16), *args[1:]), kwargs
+            norm_records.append(("input", str(source.dtype), str(source.dtype)))
+            return None
+        updated = dict(kwargs)
+        for key in ("hidden_states", "input", "x"):
+            value = updated.get(key)
+            if isinstance(value, torch.Tensor):
+                if value.dtype == torch.float32:
+                    norm_records.append(("input", str(value.dtype), str(BF16)))
+                    updated[key] = value.to(BF16)
+                    return args, updated
+                norm_records.append(("input", str(value.dtype), str(value.dtype)))
+                return None
+        raise TypeError(
+            f"could not locate RMSNorm input for {type(module).__name__}"
+        )
+
+    def record_norm_output(module, args, kwargs, output):
+        value = output[0] if isinstance(output, tuple) else output
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"unexpected RMSNorm output: {type(output)}")
+        norm_records.append(("output", str(value.dtype), str(value.dtype)))
+        if value.dtype != BF16:
+            raise AssertionError(
+                f"P2 Norm branch must return BF16, got {value.dtype}"
+            )
+
     for number, layer in enumerate(model.decoder.layers, start=1):
         if not getattr(layer.config, "fp32_residual_connection", False):
             raise AssertionError(
                 f"P2 layer {number} did not receive fp32_residual_connection=True"
+            )
+        for norm_name in ("input_layernorm", "pre_mlp_layernorm"):
+            norm_module = getattr(layer, norm_name)
+            handles.append(
+                norm_module.register_forward_pre_hook(
+                    cast_norm_branch_input, with_kwargs=True
+                )
+            )
+            handles.append(
+                norm_module.register_forward_hook(
+                    record_norm_output, with_kwargs=True
+                )
             )
         for attr in ("self_attn_bda", "mlp_bda"):
             original = getattr(layer, attr)
@@ -212,10 +260,22 @@ def _fp32_residual_boundary_scope(model, interval: int):
             )
         print(
             f"P2_FP32_RESIDUAL interval={interval} "
-            f"bda_fp32=True round_back_to_bf16_after_layers={boundaries}",
+            f"bda_fp32=True norm_branch_input=bf16 norm_branch_output=bf16 "
+            f"round_back_to_bf16_after_layers={boundaries}",
             flush=True,
         )
         yield
+        if not norm_records:
+            raise AssertionError("P2 did not execute the Norm dtype hooks")
+        if any(record[2] != str(BF16) for record in norm_records):
+            raise AssertionError(f"P2 Norm branch did not stay BF16: {norm_records}")
+        print(
+            f"P2_NORM_BOUNDARY interval={interval} "
+            f"norm_calls={len(norm_records)//2} "
+            f"source_dtypes={sorted({record[1] for record in norm_records if record[0]=='input'})} "
+            f"norm_output_dtypes={sorted({record[2] for record in norm_records if record[0]=='output'})}",
+            flush=True,
+        )
     finally:
         for handle in handles:
             handle.remove()
