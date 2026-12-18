@@ -38,6 +38,7 @@ from verl.utils.megatron_utils import unwrap_model
 from verl.utils.metric import AggregationType, Metric
 
 from .executor import SegmentEventProfiler, SegmentExecutor, prepare_replay_model, validate_replay_plan
+from .pipeline import PipelineSegmentExecutor, PipelineStage
 from .ring import (
     aggregate_cp_loss,
     make_cp1_sp_sequence_shard,
@@ -179,7 +180,7 @@ def _validate_tpr_parallel_sizes(sizes: dict[str, int], *, ppo: bool) -> int:
     Megatron owns legality checks for the configured parallel topology. TPR
     must not maintain a second, stale whitelist of TP × CP × DP combinations:
     every positive TP/CP/DP layout that Megatron can initialize may enter this
-    adapter. The current TPR PPO schedule still requires PP=EP=1.
+    adapter. PP uses one model chunk per stage and local KV ownership.
     """
     required = ("TP", "PP", "EP", "CP", "DP")
     missing = [name for name in required if name not in sizes]
@@ -191,12 +192,11 @@ def _validate_tpr_parallel_sizes(sizes: dict[str, int], *, ppo: bool) -> int:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"Megatron parallel size {name} must be a positive integer, got {value!r}")
 
-    if sizes["PP"] != 1 or sizes["EP"] != 1:
-        raise NotImplementedError(
-            "TPR PPO currently requires PP=EP=1; "
-            f"TP/CP/DP are not allowlisted, got {sizes}"
-        )
+    if sizes["EP"] != 1:
+        raise NotImplementedError(f"TPR PPO requires EP=1, got {sizes}")
     return sizes["TP"]
+
+
 def _validate_tpr_cp_combination(
     tp_size: int, cp_runtime: Any, config: Any, *, ppo: bool
 ) -> None:
@@ -278,8 +278,8 @@ def run_tpr_forward_backward_batch(
     this function BEFORE prepare_micro_batches, so shared trajectories remain
     in the same logical mini-batch. Current training scope: dense Qwen/GPT,
     TP/CP/DP use any legal Megatron topology; this adapter does not maintain
-    a separate topology allowlist. The current TPR PPO schedule requires
-    PP=EP=1. Ring is required for CP>1; native TP+SP+RingCP uses Megatron's
+    a separate topology allowlist. TPR supports non-interleaved PP
+    with EP=1. Ring is required for CP>1; native TP+SP+RingCP uses Megatron's
     sequence-parallel layout.
     Vanilla token-mean PPO; no native /M schedule
     scaling is applied because SegmentExecutor performs autograd itself.
@@ -294,7 +294,7 @@ def run_tpr_forward_backward_batch(
     if loss_function is None:
         raise ValueError("TPR PPO requires the original VERL actor loss_function")
     if len(engine.module) != 1:
-        raise NotImplementedError("TPR PPO requires exactly one Megatron model chunk (PP=VPP=1)")
+        raise NotImplementedError("TPR PPO requires exactly one Megatron model chunk per stage (VPP=1)")
 
     sizes = {
         "TP": engine.engine_config.tensor_model_parallel_size,
@@ -385,6 +385,13 @@ def run_tpr_forward_backward_batch(
     tp_check_start = time.perf_counter()
     if tp_size * sizes["CP"] > 1:
         assert_tp_plan_agreement(digest_forest_plan(forest), tp_size=tp_size, cp_size=sizes["CP"])
+    stage = None
+    if sizes["PP"] > 1:
+        from megatron.core import parallel_state
+
+        stage = PipelineStage.prepare(
+            parallel_state.get_pipeline_model_parallel_group(), prepared_model, forest,
+        )
     record_stage("tp_plan_collective_ms", tp_check_start)
     cp_runtime = resolve_engine_cp_runtime(engine, config)
     _validate_tpr_cp_combination(
@@ -451,7 +458,8 @@ def run_tpr_forward_backward_batch(
         else:
             shard_for_segment = None
         callback, counts = objective.bind_tree(tree_plan, shard_for_segment=shard_for_segment)
-        executor = SegmentExecutor(
+        executor_cls = PipelineSegmentExecutor if stage is not None else SegmentExecutor
+        executor = executor_cls(
             model,
             tree_plan.segment_plan,
             expected_layer_numbers=prepared_model.layer_numbers,
@@ -462,6 +470,7 @@ def run_tpr_forward_backward_batch(
             segment_loss_term_counts=counts,
             cp_group=cp_runtime.group,
             cp_backend=cp_runtime.backend,
+            **({"stage": stage} if stage is not None else {}),
         )
         record_stage("executor_setup_cpu_ms", setup_start)
         loss = executor.run(event_profiler=event_profiler, tree_index=tree_number)

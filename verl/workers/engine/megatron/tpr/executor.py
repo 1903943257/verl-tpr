@@ -253,12 +253,24 @@ def validate_replay_plan(
             )
 
 
+@dataclass(slots=True)
+class _SegmentGraph:
+    """The live autograd state of one physical Segment until its backward."""
+
+    segment: SegmentSpec
+    context: TPRAttentionContext
+    output: Tensor
+    anchors: PastKVAnchors
+
+
 class SegmentExecutor:
     """Execute graph-free Push and gradient-carrying Pop for a SegmentPlan.
 
     One iterative DFS owns the traversal and KV lifetime. The engine adapter
     owns gradient synchronization and optimizer steps across the forest.
     """
+
+    _leaf_group_event = "visit_leaf_group"
 
     def __init__(
         self,
@@ -407,7 +419,7 @@ class SegmentExecutor:
                 grouped = isinstance(segment_id, tuple)
                 segment = self.plan.get(segment_id[0] if grouped else segment_id)
                 children = () if grouped else self._children_of(segment_id)
-                kind = "visit_leaf_group" if grouped else "pop" if exiting else "push" if children else "visit_leaf"
+                kind = self._leaf_group_event if grouped else "pop" if exiting else "push" if children else "visit_leaf"
                 profile = None if event_profiler is None else event_profiler.begin(
                     segment, kind=kind, tree_index=tree_index, depth=depth,
                     group_size=len(segment_id) if grouped else 1,
@@ -415,7 +427,7 @@ class SegmentExecutor:
                 if exiting:
                     losses.append(self.pop(segment_id))
                 elif grouped:
-                    losses.append(self.visit_leaf_group(segment_id))
+                    losses.extend(self._run_leaf_window(segment_id))
                 elif children:
                     self.push(segment_id)
                     pending.append((segment_id, True, depth))
@@ -467,42 +479,48 @@ class SegmentExecutor:
         """Save graph-free per-layer Prefix KV without owning loss."""
 
         with self._operation():
-            segment = self.plan.get(segment_id)
-            self.push_forward_tokens += segment.length
-            context, logits = self._forward(
-                segment,
-                past_key_values={} if self.cp_enabled else self.kv_stack.build_past_key_values(),
-                no_grad=True,
-            )
-            del logits
-            self._assert_collected_layers(context)
-            # The Push context already detaches and compacts each layer's KV.
-            self.kv_stack.push(segment, context.new_key_values, shard=self._segment_shard(segment))
+            self._push_segment(self.plan.get(segment_id))
+
+    def _push_segment(self, segment: SegmentSpec) -> Tensor:
+        self.push_forward_tokens += segment.length
+        context, output = self._forward(
+            segment,
+            past_key_values={} if self.cp_enabled else self.kv_stack.build_past_key_values(),
+            no_grad=True,
+        )
+        self._assert_collected_layers(context)
+        # The Push context already detaches and compacts each layer's KV.
+        self.kv_stack.push(segment, context.new_key_values, shard=self._segment_shard(segment))
+        return output
 
     def pop(self, segment_id: SegmentId) -> Tensor:
         """Recompute current KV and relay gradients from descendant Segments."""
 
         with self._operation():
-            entry = self.kv_stack.top()
-            if entry.segment.segment_id != segment_id:
-                raise RuntimeError(f"cannot pop segment {segment_id}: stack top is {entry.segment.segment_id}")
+            segment, gradients = self._pop_prefix(segment_id)
+            return self._backward_segment(segment, gradients)
 
-            relayed_gradients = dict(entry.gradients)
-            if relayed_gradients and tuple(relayed_gradients) != self.expected_layer_numbers:
-                raise RuntimeError(
-                    f"segment {segment_id} relayed KV gradient layers must be {self.expected_layer_numbers}, "
-                    f"got {tuple(relayed_gradients)}"
-                )
-            popped_entry = self.kv_stack.pop(segment_id)
-            segment = popped_entry.segment
-            del entry
-            # The popped segment's cached KV is dead before recompute: its
-            # relayed gradients and metadata were copied above, while the
-            # replay consumes only the remaining ancestor path as past KV.
-            # Release it for CP=1 as well as CP>1 so cached current KV does not
-            # overlap with the graph-connected KV recreated by this forward.
-            popped_entry.kv.release()
-            return self._backward_segment(segment, relayed_gradients)
+    def _pop_prefix(self, segment_id: SegmentId) -> tuple[SegmentSpec, dict[int, KVPair]]:
+        entry = self.kv_stack.top()
+        if entry.segment.segment_id != segment_id:
+            raise RuntimeError(f"cannot pop segment {segment_id}: stack top is {entry.segment.segment_id}")
+
+        relayed_gradients = dict(entry.gradients)
+        if relayed_gradients and tuple(relayed_gradients) != self.expected_layer_numbers:
+            raise RuntimeError(
+                f"segment {segment_id} relayed KV gradient layers must be {self.expected_layer_numbers}, "
+                f"got {tuple(relayed_gradients)}"
+            )
+        popped_entry = self.kv_stack.pop(segment_id)
+        segment = popped_entry.segment
+        del entry
+        # The popped segment's cached KV is dead before recompute: its
+        # relayed gradients and metadata were copied above, while the
+        # replay consumes only the remaining ancestor path as past KV.
+        # Release it for CP=1 as well as CP>1 so cached current KV does not
+        # overlap with the graph-connected KV recreated by this forward.
+        popped_entry.kv.release()
+        return segment, relayed_gradients
 
     def visit_leaf(self, segment_id: SegmentId) -> Tensor:
         """Forward/backward one leaf without writing its new KV to the path stack."""
@@ -525,6 +543,9 @@ class SegmentExecutor:
                 )
 
             return self._backward_segment(segment, leaf=True)
+
+    def _run_leaf_window(self, segment_ids: tuple[SegmentId, ...]) -> list[Tensor]:
+        return [self.visit_leaf_group(segment_ids)]
 
     def visit_leaf_group(self, segment_ids: tuple[SegmentId, ...]) -> Tensor:
         """One CP1 model forward/backward for same-parent, equal-length leaves."""
@@ -574,38 +595,60 @@ class SegmentExecutor:
         *, leaf: bool = False,
     ) -> Tensor:
         """Replay against independent ancestor anchors, then return their dKV."""
-        relayed_gradients = relayed_gradients or {}
+        graph = self._start_segment(segment, leaf=leaf)
+        return self._finish_segment(graph, leaf=leaf, relayed_gradients=relayed_gradients)
+
+    def _start_segment(self, segment: SegmentSpec, *, leaf: bool) -> _SegmentGraph:
         if leaf:
             self.leaf_forward_tokens += segment.length
         else:
             self.pop_forward_tokens += segment.length
         anchors = self.kv_stack.build_past_anchors()
-        context, logits = self._forward(
+        context, output = self._forward(
             segment, no_grad=False,
             past_key_values={} if self.cp_enabled else anchors.key_values,
             sharded_past_anchors=anchors if self.cp_enabled else None,
         )
         self._assert_collected_layers(context)
-        normalized_loss = self._compute_loss(segment, logits)
-        count = self._owned_loss_count(segment)
+        return _SegmentGraph(segment, context, output, anchors)
+
+    def _finish_segment(
+        self,
+        graph: _SegmentGraph,
+        *,
+        leaf: bool,
+        relayed_gradients: Mapping[int, KVPair] | None = None,
+        output_grad: Tensor | None = None,
+        require_input_grad: bool = False,
+    ) -> Tensor:
+        segment, output = graph.segment, graph.output
         roots, gradients = [], []
-        # Empty CP objectives must still traverse Attention's collectives.
-        # Frozen current KV, however, has no graph to relay through.
-        if leaf or count or self.cp_enabled:
-            loss_root = self._prepare_backward_loss(
-                normalized_loss, logits=logits, has_owned_loss=count > 0,
-            )
-            if loss_root.requires_grad:
-                roots.append(loss_root)
-                gradients.append(None)
-        for layer, gradient in relayed_gradients.items():
-            for root, grad in zip(context.new_key_values[layer], gradient, strict=True):
+        if output_grad is not None:
+            # dH already includes loss scaling applied on the last stage.
+            normalized_loss = output.new_zeros((), dtype=torch.float32)
+            if output.requires_grad:
+                roots.append(output)
+                gradients.append(output_grad)
+        else:
+            normalized_loss = self._compute_loss(segment, output)
+            count = self._owned_loss_count(segment)
+            # dKV roots alone bypass the last layer's attention. A lossless
+            # internal segment still owes zero dKV to that layer's ancestors.
+            if leaf or count or self.cp_enabled or require_input_grad or len(self.kv_stack):
+                loss_root = self._prepare_backward_loss(
+                    normalized_loss, logits=output, has_owned_loss=count > 0,
+                )
+                if loss_root.requires_grad:
+                    roots.append(loss_root)
+                    gradients.append(None)
+        for layer, gradient in (relayed_gradients or {}).items():
+            for root, grad in zip(graph.context.new_key_values[layer], gradient, strict=True):
                 if root.requires_grad:
                     roots.append(root)
                     gradients.append(grad)
         if roots:
             torch.autograd.backward(roots, grad_tensors=gradients)
-            self.kv_stack.accumulate_anchor_gradients(anchors, consume=True)
+            self.kv_stack.accumulate_anchor_gradients(graph.anchors, consume=True)
         return normalized_loss.detach()
 
     def _forward(
@@ -672,16 +715,19 @@ class SegmentExecutor:
             if self.cp_enabled else nullcontext()
         )
         with torch.set_grad_enabled(not no_grad), rope_context, use_tpr_attention_context(context):
-            logits = self.model(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
+            output = self.model(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
         self.model_forward_calls += 1
         if os.getenv("TPR_MEM_TRACE", "0") == "1":
             print(f"TPR_MEM FORWARD_END segment={segment.segment_id} no_grad={no_grad} alloc_gib={torch.npu.memory_allocated() / (1024 ** 3):.3f} reserved_gib={torch.npu.memory_reserved() / (1024 ** 3):.3f}", flush=True)
+        self._validate_output(output, shard, len(leaf_group) if leaf_group is not None else 1)
+        return context, output
+
+    def _validate_output(self, logits: Tensor, shard: SequenceShard, batch_size: int) -> None:
         if not isinstance(logits, Tensor) or logits.ndim != 3:
             raise ValueError(f"model must return logits [batch, sequence, vocab], got {type(logits).__name__}")
-        expected_shape = (len(leaf_group) if leaf_group is not None else 1, shard.local_length)
+        expected_shape = (batch_size, shard.local_length)
         if tuple(logits.shape[:2]) != expected_shape:
             raise ValueError(f"model logits must start with shape {expected_shape}, got {tuple(logits.shape)}")
-        return context, logits
 
     def _compute_loss(self, segment: SegmentSpec, logits: Tensor) -> Tensor:
         """Delegate all policy math to VERL's original PPO callback."""

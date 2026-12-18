@@ -246,10 +246,10 @@ class TPRSelfAttention(SelfAttention):
         # Megatron's QKV and output projections already own TP collectives.
         # Their attention inputs/outputs are rank-local head shards, so TPR
         # must never all-gather KV along the TP dimension here.
-        for name in ("pipeline_model_parallel_size", "expert_model_parallel_size"):
-            value = getattr(self.config, name, 1)
-            if value != 1:
-                raise NotImplementedError(f"TPR external-KV MVP requires {name}=1, got {value}")
+        # PP boundaries carry hidden states. KV stays with its owning layer.
+        ep_size = getattr(self.config, "expert_model_parallel_size", 1)
+        if ep_size != 1:
+            raise NotImplementedError(f"TPR external-KV MVP requires expert_model_parallel_size=1, got {ep_size}")
         context_parallel_size = getattr(self.config, "context_parallel_size", 1)
         expected_context_parallel_size = (
             1 if context.attention_backend is None else context.attention_backend.parallel_size

@@ -404,7 +404,11 @@ def test_batch_preparation_is_reused_for_multiple_trees_without_module_scans(mon
         executor.kv_stack.assert_empty()
 
 
-def test_tp_sp_odd_segment_is_rejected_before_any_forward():
+def test_tp_sp_odd_segment_uses_padded_pp_shape_and_rejects_unaligned_shard(monkeypatch):
+    from verl.workers.engine.megatron.tpr import executor as executor_module
+    from verl.workers.engine.megatron.tpr.pipeline import PipelineSegmentExecutor
+    from verl.workers.engine.megatron.tpr.ring import SequenceShard
+
     executor = _executor(_PrefixModel())
     model = executor.model
     model.config = SimpleNamespace(sequence_parallel=True, tensor_model_parallel_size=2)
@@ -412,6 +416,22 @@ def test_tp_sp_odd_segment_is_rejected_before_any_forward():
     from verl.workers.engine.megatron.tpr.tree import SegmentPlan, SegmentSpec
 
     odd = SegmentPlan([SegmentSpec(0, None, torch.tensor([1, 2, 3]), 0, 0)], root_id=0)
+    # CP1 pads three logical tokens to four before the SP scatter. Each PP
+    # peer sends/receives two physical positions, never floor(3 / 2).
+    validate_replay_plan(odd, prepared, cp_size=1)
+    pp = PipelineSegmentExecutor(
+        model, odd, stage=SimpleNamespace(first=True, last=False, hidden_size=3, dtype=torch.float32),
+        prepared_model=prepared, segment_loss_fn=executor.segment_loss_fn, segment_loss_term_counts={0: 1},
+    )
+    segment = odd.get(0)
+    assert pp._wire_length(segment) == 2
+    shard = pp._segment_shard(segment)
+    assert (shard.local_length, shard.global_length) == (4, 3)
+    pp._validate_output(torch.zeros(2, 1, 3), shard, 1)
+    with pytest.raises(ValueError, match="hidden states"):
+        pp._validate_output(torch.zeros(1, 1, 3), shard, 1)
+    # A malformed shard that omits alignment must still fail preflight.
+    monkeypatch.setattr(executor_module, "make_cp1_sp_sequence_shard", lambda n, **_: SequenceShard.full(n))
     with pytest.raises(ValueError, match="must be divisible by TP=2"):
         validate_replay_plan(odd, prepared, cp_size=1)
     with pytest.raises(ValueError, match="must be divisible by TP=2"):
@@ -422,9 +442,12 @@ def test_tp_sp_odd_segment_is_rejected_before_any_forward():
     validate_replay_plan(executor.plan, prepared, cp_size=1)
 
 
-def test_tp_sp_preflight_ignores_only_globally_pruned_odd_segments():
+def test_tp_sp_preflight_ignores_only_globally_pruned_unaligned_shards(monkeypatch):
+    from verl.workers.engine.megatron.tpr import executor as executor_module
+    from verl.workers.engine.megatron.tpr.ring import SequenceShard
     from verl.workers.engine.megatron.tpr.tree import SegmentPlan, SegmentSpec
 
+    monkeypatch.setattr(executor_module, "make_cp1_sp_sequence_shard", lambda n, **_: SequenceShard.full(n))
     model = _PrefixModel()
     model.config = SimpleNamespace(sequence_parallel=True, tensor_model_parallel_size=2)
     prepared = prepare_replay_model(model, expected_layer_numbers=(1,))
@@ -489,3 +512,38 @@ def test_native_root_ring_phase_rejects_invalid_mode():
 
     with pytest.raises(ValueError, match="TPR_ROOT_NATIVE_RING_PHASE"):
         _native_root_enabled_for_stage(enabled=True, phase="invalid", no_grad=True)
+
+
+def test_pipeline_windows_follow_active_dfs_and_do_not_batch(monkeypatch):
+    from verl.workers.engine.megatron.tpr.pipeline import PipelineSegmentExecutor
+    from verl.workers.engine.megatron.tpr.tree import SegmentPlan, SegmentSpec
+
+    # Pruning 3 makes 2 an active leaf. Subtree 4 still separates 2 and 6.
+    plan = SegmentPlan(
+        [
+            SegmentSpec(0, None, torch.tensor([1, 2]), 0, 0),
+            SegmentSpec(1, 0, torch.tensor([3]), 2, 2),
+            SegmentSpec(2, 0, torch.tensor([4, 5]), 2, 2),
+            SegmentSpec(3, 2, torch.tensor([6]), 4, 4),
+            SegmentSpec(4, 0, torch.tensor([7]), 2, 2),
+            SegmentSpec(5, 4, torch.tensor([8]), 3, 3),
+            SegmentSpec(6, 0, torch.tensor([9]), 2, 2),
+        ],
+        root_id=0,
+    )
+
+    def make_executor():
+        return PipelineSegmentExecutor(
+            _PrefixModel(), plan, stage=SimpleNamespace(first=True), expected_layer_numbers=(1,),
+            active_segment_ids=frozenset({0, 1, 2, 4, 5, 6}),
+            segment_loss_fn=lambda segment, logits: (logits.sum(), {}),
+            segment_loss_term_counts={1: 1, 2: 1, 5: 1, 6: 1},
+        )
+
+    monkeypatch.setenv("TPR_LEAF_BATCH_SIZE", "1")
+    executor = make_executor()
+    assert executor._group_ready_children(executor._children_of(0)) == [(1, 2), 4, (6,)]
+    assert executor._group_ready_children(executor._children_of(4)) == [(5,)]
+    monkeypatch.setenv("TPR_LEAF_BATCH_SIZE", "2")
+    with pytest.raises(NotImplementedError, match="TPR_LEAF_BATCH_SIZE=1"):
+        make_executor()
